@@ -11,7 +11,8 @@ python="${PYTHON:-python3}"
 work="$(mktemp -d)"
 pids=()
 cleanup() {
-	for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null; done
+	# Expanded this way because bash before 4.4 treats an empty array as unset.
+	for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null; done
 	rm -rf "$work"
 }
 trap cleanup EXIT
@@ -92,7 +93,9 @@ if [ "$status" -ne 0 ]; then
 	for log in "$work"/*.log; do
 		[ "$log" = "$client_log" ] && continue
 		echo "---- server log: $(basename "$log" .log)"
-		tail -n 30 "$log"
+		# Without the lines every start-up prints, which would push an
+		# early case's lines out of what is shown.
+		grep -v 'Duplicate reference type' "$log" | tail -n 80
 	done
 fi
 exit "$status"
