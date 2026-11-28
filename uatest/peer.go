@@ -18,16 +18,19 @@
 //	p.ExpectClosed(time.Second)
 //
 // Every helper fails the test, through t.Fatalf, when the connection does not
-// behave as the helper's name says.
+// behave as the helper's name says. A Peer belongs to the goroutine running
+// its test.
 package uatest
 
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/url"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -62,29 +65,54 @@ func FrameWithSize(msgType string, size uint32, body []byte) []byte {
 type Peer struct {
 	t    testing.TB
 	conn net.Conn
+	// buf holds what the server has sent and no call has returned yet: the
+	// start of a frame whose rest had not arrived when a read timed out.
+	buf []byte
+	// unframed is set once the server has sent a header that cannot start a
+	// frame. Nothing after it can be read as frames.
+	unframed error
 }
 
 // Dial connects to the host and port of an opc.tcp endpoint URL and sends
 // nothing. The connection is closed when the test ends.
 func Dial(t testing.TB, endpoint string) *Peer {
 	t.Helper()
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Host == "" {
-		t.Fatalf("uatest: %q is not an endpoint URL: %v", endpoint, err)
-	}
-	conn, err := net.DialTimeout("tcp", u.Host, 5*time.Second)
+	addr, err := address(endpoint)
 	if err != nil {
-		t.Fatalf("uatest: dial %s: %v", u.Host, err)
+		t.Fatalf("uatest: %v", err)
+	}
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("uatest: dial %s: %v", addr, err)
 	}
 	p := &Peer{t: t, conn: conn}
 	t.Cleanup(p.Close)
 	return p
 }
 
+// address returns the host:port of an opc.tcp endpoint URL, with the default
+// port when the URL names none.
+func address(endpoint string) (string, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return "", fmt.Errorf("%q is not an endpoint URL: %v", endpoint, err)
+	}
+	if u.Scheme != "opc.tcp" || u.Hostname() == "" {
+		return "", fmt.Errorf("%q is not an endpoint URL: want opc.tcp://host[:port]", endpoint)
+	}
+	port := u.Port()
+	if port == "" {
+		port = "4840" // the port registered for opc.tcp
+	}
+	return net.JoinHostPort(u.Hostname(), port), nil
+}
+
 // Close closes the connection. It may be called more than once.
 func (p *Peer) Close() { _ = p.conn.Close() }
 
-// Write sends b as it is.
+// Write sends b as it is. A write the server does not take fails the test,
+// which includes a write after the server has closed the connection: check
+// for the close with ExpectClosed before sending anything more.
 func (p *Peer) Write(b []byte) {
 	p.t.Helper()
 	_ = p.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
@@ -141,38 +169,77 @@ func (p *Peer) Hello(endpoint string) *uacp.Acknowledge {
 	return ack
 }
 
-// ReadFrame reads one frame, waiting up to within for all of it. It returns
-// io.EOF when the server closed the connection before a frame began, and an
-// error for which IsTimeout is true when nothing arrived in time.
+// ErrNotAFrame is returned by ReadFrame when the server sent eight bytes that
+// cannot be a frame header, because the size they give is smaller than a
+// header or implausibly large. The connection may well still be open.
+var ErrNotAFrame = errors.New("uatest: the server sent a frame with an impossible size")
+
+// ReadFrame reads one frame, waiting up to within for all of it.
+//
+// It returns io.EOF when the server closed the connection before a frame
+// began, and io.ErrUnexpectedEOF when it closed part-way through one. It
+// returns an error for which IsTimeout is true when a whole frame did not
+// arrive in time; the part that did arrive is kept, and the next call goes on
+// from it. It returns ErrNotAFrame, on this call and every later one, when
+// what arrived cannot be a frame.
 func (p *Peer) ReadFrame(within time.Duration) (msgType string, body []byte, err error) {
-	_ = p.conn.SetReadDeadline(time.Now().Add(within))
-	hdr := make([]byte, HeaderLen)
-	if _, err := io.ReadFull(p.conn, hdr); err != nil {
-		return "", nil, closedAsEOF(err)
+	if p.unframed != nil {
+		return "", nil, p.unframed
 	}
-	size := binary.LittleEndian.Uint32(hdr[4:])
+	deadline := time.Now().Add(within)
+	if err := p.fill(HeaderLen, deadline); err != nil {
+		return "", nil, err
+	}
+	msgType = string(p.buf[:4])
+	size := binary.LittleEndian.Uint32(p.buf[4:])
 	if size < HeaderLen || size > 64<<20 {
-		return string(hdr[:4]), nil, errors.New("uatest: the server sent a frame with an impossible size")
+		p.unframed = ErrNotAFrame
+		return msgType, nil, p.unframed
 	}
-	body = make([]byte, size-HeaderLen)
-	if _, err := io.ReadFull(p.conn, body); err != nil {
-		return string(hdr[:4]), nil, closedAsEOF(err)
+	if err := p.fill(int(size), deadline); err != nil {
+		return msgType, nil, err
 	}
-	return string(hdr[:4]), body, nil
+	body = append([]byte(nil), p.buf[HeaderLen:size]...)
+	p.buf = p.buf[size:]
+	return msgType, body, nil
 }
 
-// IsTimeout reports whether err, from ReadFrame, means that nothing arrived
-// in time and the connection is still open.
+// fill reads until buf holds n bytes.
+func (p *Peer) fill(n int, deadline time.Time) error {
+	for len(p.buf) < n {
+		if err := p.read(deadline); err != nil {
+			if err == io.EOF && len(p.buf) > 0 {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// read appends whatever arrives next to buf. Its error is io.EOF when the
+// server closed the connection, cleanly or with a reset; an error for which
+// IsTimeout is true when nothing arrived by the deadline; and otherwise the
+// connection's own error, which is how a connection this side closed shows.
+func (p *Peer) read(deadline time.Time) error {
+	_ = p.conn.SetReadDeadline(deadline)
+	chunk := make([]byte, 4096)
+	n, err := p.conn.Read(chunk)
+	p.buf = append(p.buf, chunk[:n]...)
+	switch {
+	case n > 0, err == nil:
+		// What arrived is reported first. An error that came with it is
+		// still there for the next read.
+		return nil
+	case errors.Is(err, io.EOF), errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.ECONNABORTED), errors.Is(err, syscall.EPIPE):
+		return io.EOF
+	}
+	return err
+}
+
+// IsTimeout reports whether err, from ReadFrame, means that a whole frame did
+// not arrive in time. The connection was still open then.
 func IsTimeout(err error) bool { return errors.Is(err, os.ErrDeadlineExceeded) }
-
-// closedAsEOF turns the several ways a read reports a connection the other
-// side closed, cleanly or with a reset, into io.EOF.
-func closedAsEOF(err error) error {
-	if err == nil || IsTimeout(err) {
-		return err
-	}
-	return io.EOF
-}
 
 // ExpectError reads the next frame, which must be an Error frame, and returns
 // it.
@@ -193,33 +260,60 @@ func (p *Peer) ExpectError(within time.Duration) *uacp.Error {
 }
 
 // ExpectClosed waits for the server to close the connection, reading and
-// discarding anything it sends first.
+// discarding anything it sends first, frames or not. Only the server's own
+// close counts: the test fails if the connection is still open after within,
+// and if this side closed it.
 func (p *Peer) ExpectClosed(within time.Duration) {
 	p.t.Helper()
 	deadline := time.Now().Add(within)
 	for {
-		_, _, err := p.ReadFrame(time.Until(deadline))
+		p.buf = p.buf[:0]
+		err := p.read(deadline)
 		switch {
 		case err == nil:
 			continue
+		case err == io.EOF:
+			return
 		case IsTimeout(err):
 			p.t.Fatalf("uatest: the server kept the connection open for %s", within)
+		default:
+			p.t.Fatalf("uatest: could not tell whether the server closed the connection: %v", err)
 		}
 		return
 	}
 }
 
 // ExpectOpenFor checks that the server neither closes the connection nor
-// sends anything for d.
+// sends anything for d, not even part of a frame.
 func (p *Peer) ExpectOpenFor(d time.Duration) {
 	p.t.Helper()
-	msgType, _, err := p.ReadFrame(d)
-	switch {
-	case err == nil:
-		p.t.Fatalf("uatest: the server sent %s; want silence for %s", msgType, d)
-	case !IsTimeout(err):
-		p.t.Fatalf("uatest: the server closed the connection within %s", d)
+	deadline := time.Now().Add(d)
+	for {
+		if len(p.buf) > 0 {
+			p.t.Fatalf("uatest: the server sent %d bytes (% x); want silence for %s", len(p.buf), head(p.buf), d)
+			return
+		}
+		err := p.read(deadline)
+		switch {
+		case err == nil:
+			continue
+		case IsTimeout(err):
+			return
+		case err == io.EOF:
+			p.t.Fatalf("uatest: the server closed the connection within %s", d)
+		default:
+			p.t.Fatalf("uatest: could not watch the connection for %s: %v", d, err)
+		}
+		return
 	}
+}
+
+// head returns the first few bytes of b, for a message.
+func head(b []byte) []byte {
+	if len(b) > 16 {
+		return b[:16]
+	}
+	return b
 }
 
 func describe(err error) string {
@@ -228,6 +322,8 @@ func describe(err error) string {
 		return "nothing in time"
 	case errors.Is(err, io.EOF):
 		return "a closed connection"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "a connection closed part-way through a frame"
 	}
 	return err.Error()
 }

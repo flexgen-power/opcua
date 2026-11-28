@@ -26,8 +26,8 @@ interop:
 # test`; this looks further. FUZZTIME is per target.
 FUZZTIME ?= 30s
 fuzz:
-	go test -run '^$$' -fuzz FuzzDecode -fuzztime $(FUZZTIME) ./uacp
-	go test -run '^$$' -fuzz FuzzDecodeHeaders -fuzztime $(FUZZTIME) ./uasc
+	go test -run '^$$' -fuzz '^FuzzDecode$$' -fuzztime $(FUZZTIME) ./uacp
+	go test -run '^$$' -fuzz '^FuzzDecodeHeaders$$' -fuzztime $(FUZZTIME) ./uasc
 
 examples:
 	go build -o build/ ./examples/...
