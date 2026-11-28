@@ -10,15 +10,16 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same pull request replaces the run in progress. Runs
-# for pushes to a branch are left to finish, so that each merge has a result.
+# A newer push to the same pull request replaces the run in progress. A run
+# for a push to a branch gets a group of its own, so that it neither waits for
+# another run nor is dropped from a queue, and each merge has a result.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
-    name: Test go${{ matrix.go }}
+    name: Test (Go ${{ matrix.go }})
     runs-on: ubuntu-latest
     # The server package's tests take a few minutes under the race detector.
     # The limit is there to end a hang, not to bound a normal run.
