@@ -3,10 +3,12 @@
 Usage: client.py <endpoint-url> <namespace-index> <SignAndEncrypt|Sign> <case>...
 
 Each case prints one line: RESULT <name>: PASS|FAIL <detail>.
-The process exits non-zero if any case failed.
+The process exits 1 if any case failed.
 """
 import asyncio
+import atexit
 import logging
+import shutil
 import socket
 import sys
 import tempfile
@@ -19,6 +21,7 @@ from asyncua.crypto.security_policies import SecurityPolicyBasic256Sha256
 
 # The client key pair is generated per run and never written next to the script.
 WORK = Path(tempfile.mkdtemp(prefix="asyncua-interop-"))
+atexit.register(shutil.rmtree, WORK, ignore_errors=True)
 FAILED = []
 APP_URI = "urn:interop:asyncua-client"
 USER, PW = "scada", "correct horse battery staple"
@@ -42,6 +45,26 @@ async def secure_client(url, user=USER, pw=PW, mode=ua.MessageSecurityMode.SignA
         c.secure_channel_timeout = lifetime_ms
     await c.set_security(SecurityPolicyBasic256Sha256, certificate=str(cert), private_key=str(key), mode=mode)
     return c
+
+
+def count_renewals(c):
+    """Counts the secure channel renewals the client makes.
+
+    The renewal cases are about what happens around a renewal, so they have to
+    know that one took place. The client renews at three quarters of the
+    lifetime the server grants, and a server that granted a long one would
+    leave these cases with nothing to check.
+    """
+    counter = {"n": 0}
+    original = c.open_secure_channel
+
+    async def counted(renew=False):
+        if renew:
+            counter["n"] += 1
+        return await original(renew)
+
+    c.open_secure_channel = counted
+    return counter
 
 
 def result(name, ok, detail=""):
@@ -75,7 +98,9 @@ async def t_anonymous_on_secure(url, ns, mode):
         async with c:
             result("anonymous_refused", False, "connected")
     except ua.UaStatusCodeError as e:
-        result("anonymous_refused", True, f"{type(e).__name__} {e}")
+        refusals = (ua.StatusCodes.BadIdentityTokenInvalid, ua.StatusCodes.BadIdentityTokenRejected,
+                    ua.StatusCodes.BadUserAccessDenied)
+        result("anonymous_refused", e.code in refusals, f"{type(e).__name__} {e}")
     except Exception as e:
         result("anonymous_refused", False, f"{type(e).__name__} {e}")
 
@@ -94,6 +119,7 @@ class Handler:
 
 async def t_renewal(url, ns, mode, lifetime_ms=4000, seconds=25):
     c = await secure_client(url, mode=mode, lifetime_ms=lifetime_ms)
+    renewals = count_renewals(c)
     h = Handler()
     start = time.monotonic()
     reads = errors = 0
@@ -114,9 +140,10 @@ async def t_renewal(url, ns, mode, lifetime_ms=4000, seconds=25):
                         break
                 await asyncio.sleep(0.02)
             stale = time.monotonic() - h.last if h.last else -1
-            ok = errors == 0 and h.count > 50 and 0 <= stale < 2
+            ok = errors == 0 and h.count > 50 and 0 <= stale < 2 and renewals["n"] >= 4
             result("renewal_under_load", ok,
-                   f"lifetime={lifetime_ms}ms ran={time.monotonic()-start:.1f}s reads={reads} read_errors={errors} "
+                   f"lifetime={lifetime_ms}ms ran={time.monotonic()-start:.1f}s renewals={renewals['n']} "
+                   f"reads={reads} read_errors={errors} "
                    f"notifications={h.count} last_notification_age={stale:.1f}s first_error='{err}'")
     except Exception as e:
         stale = time.monotonic() - h.last if h.last else -1
@@ -128,6 +155,7 @@ async def t_renewal(url, ns, mode, lifetime_ms=4000, seconds=25):
 async def t_renewal_idle(url, ns, mode, lifetime_ms=4000):
     """No requests in flight while the channel renews; read after each renewal."""
     c = await secure_client(url, mode=mode, lifetime_ms=lifetime_ms)
+    renewals = count_renewals(c)
     done = 0
     try:
         async with c:
@@ -136,7 +164,8 @@ async def t_renewal_idle(url, ns, mode, lifetime_ms=4000):
                 await asyncio.sleep(lifetime_ms * 0.75 / 1000 + 0.4)  # just after a renewal
                 await node.read_value()
                 done += 1
-            result("renewal_idle", True, f"lifetime={lifetime_ms}ms reads_after_renewals={done}")
+            result("renewal_idle", renewals["n"] >= 3,
+                   f"lifetime={lifetime_ms}ms renewals={renewals['n']} reads_after_renewals={done}")
     except Exception as e:
         result("renewal_idle", False, f"lifetime={lifetime_ms}ms reads_after_renewals={done} exc={type(e).__name__} {e}")
 

@@ -10,10 +10,11 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same pull request replaces the run in progress.
+# A newer push to the same pull request replaces the run in progress. Runs
+# for pushes to a branch are left to finish, so that each merge has a result.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -25,21 +26,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The oldest release go.mod allows, and a current one.
-        go: ["1.23.x", "1.25.x"]
+        # The oldest release go.mod allows, and the newest stable one.
+        go: ["1.23.x", "stable"]
 
     steps:
       - name: Check out code into the Go module directory
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Go ${{ matrix.go }}
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version: ${{ matrix.go }}
         id: go
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11.X"
           architecture: "x64"
@@ -66,15 +67,18 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
-          go-version: "1.25.x"
+          go-version: stable
+          # The test job for the same Go version saves the build cache. This
+          # job would only take its key and leave it without the test objects.
+          cache: false
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11.X"
 

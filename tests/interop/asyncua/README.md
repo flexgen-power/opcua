@@ -14,7 +14,9 @@ tests/interop/asyncua/run.sh
 Needs Go and Python 3 with `venv`. The script installs `asyncua` into a
 temporary virtualenv, builds `server/`, starts four server variants on
 `BASE_PORT` (default 48400) and the three ports above it, runs the cases and
-exits non-zero if any fail. It takes about two minutes.
+exits non-zero if any fail, or if any did not report a result at all. On a
+failure it prints the client's error output and the end of each server's log.
+It takes about two minutes.
 
 ## What it covers
 
@@ -30,6 +32,9 @@ for a 4-second channel lifetime, so asyncua renews its secure channel every
 | `renewal_idle` | Four renewals with one read after each |
 | `renewal` | 25 seconds of reads every 20 ms and a 50 ms subscription, across about eight renewals |
 | `none` | Anonymous over None, when that endpoint is enabled |
+
+Both renewal cases count the renewals the client made, and fail if there were
+too few to have checked anything.
 
 Server variants: SignAndEncrypt, Sign, a server certificate presented as a
 leaf plus CA chain, and a None endpoint beside the secured one.
