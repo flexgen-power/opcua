@@ -1,1 +1,15 @@
+# The client library, and everything it pulls in, at the versions the check
+# was last run with. Listed in full so that a run today and a run next month
+# install the same code.
 asyncua==2.1.0
+aiosqlite==0.22.1
+anyio==4.16.0
+cffi==2.1.1
+cryptography==50.0.2
+idna==3.20
+pycparser==3.12
+python-dateutil==4.0.0
+pytz==2026.6
+sortedcontainers==2.4.0
+typing_extensions==4.16.0
+tzdata==2026.6

@@ -41,25 +41,58 @@ start sign "$((base_port + 1))" -mode Sign
 start chain "$((base_port + 2))" -chain
 start insecure "$((base_port + 3))" -allow-insecure
 
-client() { "$work/venv/bin/python" "$here/client.py" "$@" 2>/dev/null | grep '^RESULT'; }
-status=0
+out="$work/results.txt"
+client_log="$work/client-stderr.log"
+: >"$out"
+: >"$client_log"
+expected=0
+client_died=0
+# run <label> <server name> <port> <mode> <case>...
+# Each case prints one RESULT line. The cases asked for are counted, so that a
+# client that stops early, or never starts, is not mistaken for a pass.
 run() {
 	local label="$1" name="$2" port="$3" mode="$4"
 	shift 4
-	echo "== $label"
-	# The exit status is taken from the RESULT lines below, not from the client.
-	client "opc.tcp://localhost:$port" "$(ns "$name")" "$mode" "$@" || true
+	expected=$((expected + $#))
+	echo "== $label" | tee -a "$out"
+	echo "== $label" >>"$client_log"
+	"$work/venv/bin/python" "$here/client.py" "opc.tcp://localhost:$port" "$(ns "$name")" "$mode" "$@" 2>>"$client_log" |
+		grep --line-buffered '^RESULT' | tee -a "$out"
+	# The client exits 1 when a case failed, which its RESULT line already
+	# says. Any other status means it did not get through its cases.
+	local rc="${PIPESTATUS[0]}"
+	if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+		client_died=1
+		echo "the client exited with status $rc" | tee -a "$client_log"
+	fi
 }
 
-out="$work/results.txt"
-{
-	run "SignAndEncrypt" encrypt "$base_port" SignAndEncrypt basic wrong_password anonymous renewal_idle renewal
-	run "Sign" sign "$((base_port + 1))" Sign basic wrong_password renewal
-	run "Server certificate is a chain" chain "$((base_port + 2))" SignAndEncrypt basic wrong_password
-	run "None endpoint enabled beside the secured one" insecure "$((base_port + 3))" SignAndEncrypt none basic
-} | tee "$out"
+run "SignAndEncrypt" encrypt "$base_port" SignAndEncrypt basic wrong_password anonymous renewal_idle renewal
+run "Sign" sign "$((base_port + 1))" Sign basic wrong_password renewal
+run "Server certificate is a chain" chain "$((base_port + 2))" SignAndEncrypt basic wrong_password
+run "None endpoint enabled beside the secured one" insecure "$((base_port + 3))" SignAndEncrypt none basic
 
-grep -q ': FAIL' "$out" && status=1
+passed="$(grep -c ': PASS' "$out")"
+failed="$(grep -c ': FAIL' "$out")"
 echo
-echo "passed: $(grep -c ': PASS' "$out")  failed: $(grep -c ': FAIL' "$out")"
+echo "passed: $passed  failed: $failed  expected: $expected"
+status=0
+if [ "$failed" -ne 0 ]; then
+	status=1
+fi
+if [ "$client_died" -ne 0 ] || [ $((passed + failed)) -ne "$expected" ]; then
+	echo "only $((passed + failed)) of $expected cases reported a result" >&2
+	status=1
+fi
+if [ "$status" -ne 0 ]; then
+	# The logs are in a directory that is removed on exit, so show them now.
+	echo
+	echo "---- client stderr"
+	tail -n 60 "$client_log"
+	for log in "$work"/*.log; do
+		[ "$log" = "$client_log" ] && continue
+		echo "---- server log: $(basename "$log" .log)"
+		tail -n 30 "$log"
+	done
+fi
 exit "$status"
