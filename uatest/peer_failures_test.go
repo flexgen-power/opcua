@@ -171,6 +171,11 @@ func TestExpectOpenForNeedsSilence(t *testing.T) {
 		got := failure(t, endpoint, func(p *uatest.Peer) { p.ExpectOpenFor(5 * time.Second) })
 		wantFailure(t, got, "the server closed the connection")
 	})
+	t.Run("no time to watch for", func(t *testing.T) {
+		endpoint := scripted(t, func(net.Conn) {})
+		got := failure(t, endpoint, func(p *uatest.Peer) { p.ExpectOpenFor(0) })
+		wantFailure(t, got, "watches for no time at all")
+	})
 }
 
 func TestExpectErrorNeedsAnErrorFrame(t *testing.T) {

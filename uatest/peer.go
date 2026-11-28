@@ -30,7 +30,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"syscall"
 	"testing"
 	"time"
 
@@ -217,10 +216,11 @@ func (p *Peer) fill(n int, deadline time.Time) error {
 	return nil
 }
 
-// read appends whatever arrives next to buf. Its error is io.EOF when the
-// server closed the connection, cleanly or with a reset; an error for which
-// IsTimeout is true when nothing arrived by the deadline; and otherwise the
-// connection's own error, which is how a connection this side closed shows.
+// read appends whatever arrives next to buf. Its error is an error for which
+// IsTimeout is true when nothing arrived by the deadline; net.ErrClosed,
+// wrapped, when this side had closed the connection; and io.EOF for anything
+// else, which is the server closing it, cleanly or with a reset. How a reset
+// is reported differs between platforms, so it is not matched by name.
 func (p *Peer) read(deadline time.Time) error {
 	_ = p.conn.SetReadDeadline(deadline)
 	chunk := make([]byte, 4096)
@@ -231,10 +231,10 @@ func (p *Peer) read(deadline time.Time) error {
 		// What arrived is reported first. An error that came with it is
 		// still there for the next read.
 		return nil
-	case errors.Is(err, io.EOF), errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.ECONNABORTED), errors.Is(err, syscall.EPIPE):
-		return io.EOF
+	case IsTimeout(err), errors.Is(err, net.ErrClosed):
+		return err
 	}
-	return err
+	return io.EOF
 }
 
 // IsTimeout reports whether err, from ReadFrame, means that a whole frame did
@@ -287,6 +287,12 @@ func (p *Peer) ExpectClosed(within time.Duration) {
 // sends anything for d, not even part of a frame.
 func (p *Peer) ExpectOpenFor(d time.Duration) {
 	p.t.Helper()
+	if d <= 0 {
+		// A read whose deadline has passed reports a timeout without
+		// looking, which would pass on any connection.
+		p.t.Fatalf("uatest: ExpectOpenFor(%s) watches for no time at all", d)
+		return
+	}
 	deadline := time.Now().Add(d)
 	for {
 		if len(p.buf) > 0 {
