@@ -68,3 +68,77 @@ func TestCloseWhileAConnectionIsBeingRegistered(t *testing.T) {
 		}
 	}
 }
+
+// loopback returns the server side of a new connection, and its client side.
+func loopback(t *testing.T, ctx context.Context) (server, client *uacp.Conn) {
+	t.Helper()
+	l, err := uacp.Listen(ctx, "opc.tcp://127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer l.Close()
+	accepted := make(chan *uacp.Conn, 1)
+	go func() {
+		c, err := l.Accept(ctx)
+		if err != nil {
+			t.Errorf("accept: %v", err)
+		}
+		accepted <- c
+	}()
+	client, err = uacp.Dial(ctx, "opc.tcp://"+l.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+	if server = <-accepted; server == nil {
+		t.FailNow()
+	}
+	return server, client
+}
+
+// A closed broker registers nothing, and one that is opened again does. That
+// holds however the close ended: one that gave up waiting for a channel must
+// not leave the broker shut once its server is started again.
+func TestAClosedBrokerRegistersNothingUntilItIsOpenedAgain(t *testing.T) {
+	ctx := context.Background()
+	cb := newChannelBroker(nil, time.Second, 0)
+	if err := cb.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	late, _ := loopback(t, ctx)
+	refused := make(chan struct{})
+	go func() {
+		defer close(refused)
+		_ = cb.RegisterConn(ctx, late, nil, nil)
+	}()
+	select {
+	case <-refused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a connection that arrived after the close was kept")
+	}
+	if n := channelCount(cb); n != 0 {
+		t.Fatalf("a closed broker holds %d channels", n)
+	}
+
+	cb.open()
+	conn, client := loopback(t, ctx)
+	registered := make(chan struct{})
+	go func() {
+		defer close(registered)
+		_ = cb.RegisterConn(ctx, conn, nil, nil)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for channelCount(cb) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("a broker that was opened again did not register a connection")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	client.Close()
+	select {
+	case <-registered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection's goroutine outlived its client")
+	}
+}

@@ -286,6 +286,8 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 	// Set before the first connection is accepted; the channels only read it.
 	s.cb.enabledSecurity = enabledSecurity(s.Endpoints())
+	// A broker that an earlier Close shut registers connections again.
+	s.cb.open()
 
 	go s.acceptAndRegister(ctx, s.l)
 	go s.monitorConnections(ctx)

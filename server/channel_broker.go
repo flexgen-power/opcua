@@ -57,10 +57,9 @@ type channelBroker struct {
 	mu sync.RWMutex
 	// s is a slice of all SecureChannels watched by the channelBroker
 	s map[uint32]*uasc.SecureChannel
-	// closing is set while Close is closing channels and waiting for their
-	// goroutines. A connection that arrives then is closed, not registered:
-	// Close has already been through s and would neither close it nor,
-	// safely, wait for it.
+	// closing is set by Close and cleared by open. A connection that arrives
+	// in between is closed, not registered: Close has already been through s
+	// and would neither close it nor, safely, wait for it.
 	closing bool
 
 	// Next Secure Channel ID to issue to a client
@@ -188,6 +187,9 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 	c.mu.Lock()
 	if c.closing {
 		c.mu.Unlock()
+		if c.logger != nil {
+			c.logger.Warn("closing a connection that arrived after the server began to close")
+		}
 		conn.Close()
 		sc.Close()
 		return nil
@@ -285,6 +287,15 @@ outer:
 	return nil
 }
 
+// open lets the broker register connections. A new broker is open. One that
+// has been closed registers nothing until its server is started again and
+// calls this, however its Close ended.
+func (c *channelBroker) open() {
+	c.mu.Lock()
+	c.closing = false
+	c.mu.Unlock()
+}
+
 // Close gracefully closes all secure channels
 // todo(fs): use ctx
 func (c *channelBroker) Close() error {
@@ -304,11 +315,6 @@ func (c *channelBroker) Close() error {
 	}()
 	select {
 	case <-done:
-		// Every channel's goroutine has ended, so the broker can take
-		// connections again if its server is started again.
-		c.mu.Lock()
-		c.closing = false
-		c.mu.Unlock()
 	case <-time.After(10 * time.Second): // todo(fs): magic number
 		if c.logger != nil {
 			c.logger.Error("CloseAll: timed out waiting for channels to exit")
