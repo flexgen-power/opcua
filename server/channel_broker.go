@@ -51,7 +51,11 @@ func (c *channelBroker) receive(ctx context.Context, recv func(context.Context) 
 type channelBroker struct {
 	endpoints map[string]*ua.EndpointDescription
 
-	wg sync.WaitGroup
+	// wg counts the goroutines of the channels registered since the broker
+	// was last opened. It is replaced, under mu, each time the broker is
+	// opened: a close that gave up waiting leaves a goroutine in Wait, and
+	// counting a later connection in the same group would race with it.
+	wg *sync.WaitGroup
 
 	// mu protects concurrent modification of s, secureChannelID, and secureTokenID
 	mu sync.RWMutex
@@ -94,6 +98,7 @@ func newChannelBroker(logger Logger, responseWriteTimeout, dispatchTimeout time.
 	return &channelBroker{
 		endpoints:            make(map[string]*ua.EndpointDescription),
 		s:                    make(map[uint32]*uasc.SecureChannel),
+		wg:                   new(sync.WaitGroup),
 		msgChan:              make(chan *uasc.MessageBody),
 		secureChannelID:      uint32(rng.Int31()),
 		secureTokenID:        uint32(rng.Int31()),
@@ -196,9 +201,10 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 	}
 	c.s[secureChannelID] = sc
 	channelCount := len(c.s)
-	c.wg.Add(1)
+	wg := c.wg
+	wg.Add(1)
 	c.mu.Unlock()
-	defer c.wg.Done()
+	defer wg.Done()
 	// Logger callbacks are external code and must not run under the broker lock.
 	emitDiagInfo(c.logger, diagPayload{
 		Event:           "channel_registered",
@@ -292,7 +298,10 @@ outer:
 // calls this, however its Close ended.
 func (c *channelBroker) open() {
 	c.mu.Lock()
-	c.closing = false
+	if c.closing {
+		c.closing = false
+		c.wg = new(sync.WaitGroup)
+	}
 	c.mu.Unlock()
 }
 
@@ -302,6 +311,7 @@ func (c *channelBroker) Close() error {
 	var err error
 	c.mu.Lock()
 	c.closing = true
+	wg := c.wg
 	for _, s := range c.s {
 		s.Close()
 	}
@@ -311,7 +321,7 @@ func (c *channelBroker) Close() error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		c.wg.Wait()
+		wg.Wait()
 	}()
 	select {
 	case <-done:
