@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 
@@ -28,6 +29,17 @@ func TestResponseWriteDeadlineSelection(t *testing.T) {
 }
 
 func TestWriteResponseTimeoutClosesTransport(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// This test forces a write to block by filling the TCP send buffer
+		// (SetWriteBuffer(1024) + an 8 MiB write with no reader) so the
+		// ResponseWriteTimeout fires. The Windows loopback stack does not honour
+		// a small SO_SNDBUF the same way and absorbs the write, so it never
+		// blocks and the timeout never trips. The deadline-selection logic is
+		// covered portably by TestResponseWriteDeadlineSelection; the blocked-
+		// write path is exercised on the Unix runners.
+		t.Skip("relies on a full TCP send buffer to block the write; not reproducible on Windows loopback")
+	}
+
 	serverTCP, clientTCP := tcpPair(t)
 	defer clientTCP.Close()
 	if err := serverTCP.SetWriteBuffer(1024); err != nil {
