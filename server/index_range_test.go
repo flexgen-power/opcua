@@ -228,7 +228,14 @@ func TestReadHonoursIndexRange(t *testing.T) {
 func TestMonitoredItemsHonourIndexRange(t *testing.T) {
 	srv, arrayID, _ := newIndexRangeServer(t)
 	sess := srv.sb.NewSession()
-	subID := createTestSubscription(t, srv, sess)
+	// Use a subscription whose run() loop is not started. Notify both records a
+	// pending notification and wakes run(), which immediately drains pending into
+	// its publish queue; a running loop therefore clears pending before this test
+	// can read it, racily -- it passed on Linux and failed on Windows. Without
+	// run(), delivery (collect + deliver + Notify) still happens on the calling
+	// goroutine, so pending is populated deterministically. Only publishing, which
+	// this test does not exercise, needs run().
+	subID, sub := idleSubscription(t, srv, sess)
 
 	item := func(handle uint32, rng string) *ua.MonitoredItemCreateRequest {
 		return &ua.MonitoredItemCreateRequest{
@@ -266,7 +273,6 @@ func TestMonitoredItemsHonourIndexRange(t *testing.T) {
 	}
 
 	srv.MonitoredItemService.ChangeNotification(arrayID)
-	sub := srv.SubscriptionService.Subs[subID]
 	sub.pendingMu.Lock()
 	defer sub.pendingMu.Unlock()
 	if n := sub.pending[1]; n == nil || !reflect.DeepEqual(n.Value.Value.Value(), []uint16{3302, 3303}) {
@@ -278,4 +284,29 @@ func TestMonitoredItemsHonourIndexRange(t *testing.T) {
 	if _, ok := sub.pending[2]; ok {
 		t.Fatal("the rejected item produced a notification")
 	}
+}
+
+// idleSubscription registers a subscription without starting its run() loop, so
+// Notify's pending map is not drained while a test inspects it. It returns the
+// subscription ID (for CreateMonitoredItems) and the subscription itself. Unlike
+// createTestSubscription it does not exercise publishing; use it only to observe
+// what delivery places in pending.
+func idleSubscription(t *testing.T, srv *Server, sess *session) (uint32, *Subscription) {
+	t.Helper()
+	ss := srv.SubscriptionService
+	ss.Mu.Lock()
+	id := ss.nextID()
+	sub := NewSubscription()
+	sub.srv = ss
+	sub.Session = sess
+	sub.ID = id
+	sub.RevisedPublishingInterval = float64(time.Hour / time.Millisecond)
+	ss.Subs[id] = sub
+	ss.Mu.Unlock()
+	t.Cleanup(func() {
+		ss.Mu.Lock()
+		delete(ss.Subs, id)
+		ss.Mu.Unlock()
+	})
+	return id, sub
 }
