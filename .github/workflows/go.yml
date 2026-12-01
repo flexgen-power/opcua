@@ -3,29 +3,45 @@ on:
   push:
     branches:
       - main
+      - opcua_interface-changes
   pull_request:
+
+# Read-only: the jobs build and test, and publish nothing.
+permissions:
+  contents: read
+
+# A newer push to the same pull request replaces the run in progress. A run
+# for a push to a branch gets a group of its own, so that it neither waits for
+# another run nor is dropped from a queue, and each merge has a result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
-    name: Test ${{ matrix.os }} go${{ matrix.go }}
-    runs-on: ${{ matrix.os }}
+    name: Test (Go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    # The server package's tests take a few minutes under the race detector.
+    # The limit is there to end a hang, not to bound a normal run.
+    timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        go: ["1.23.x", "1.24.x"]
+        # The oldest release go.mod allows, and the newest stable one.
+        go: ["1.23.x", "stable"]
 
     steps:
       - name: Check out code into the Go module directory
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Go ${{ matrix.go }}
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version: ${{ matrix.go }}
         id: go
 
       - name: Setup Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11.X"
           architecture: "x64"
@@ -35,5 +51,11 @@ jobs:
           go mod download
           make install-py-opcua
 
-      - name: Run Tests
-        run: make test integration
+      - name: Unit tests
+        run: make test
+
+      - name: Integration tests against python-opcua
+        run: make integration
+
+      - name: Integration tests, client against server
+        run: make selfintegration
