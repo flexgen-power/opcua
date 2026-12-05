@@ -168,6 +168,10 @@ type SecureChannel struct {
 	// c is the uacp connection
 	c *uacp.Conn
 
+	// respConn, when set, replaces c for the response write path
+	// (writeResponse). It exists so tests can inject a net.Conn double.
+	respConn responseConn
+
 	// cfg is the configuration for the secure channel.
 	cfg *Config
 
@@ -1463,7 +1467,18 @@ func (s *SecureChannel) sendResponseLocked(ctx context.Context, instance *channe
 	return nil
 }
 
+// responseConn is the subset of the transport writeResponse uses.
+type responseConn interface {
+	Write([]byte) (int, error)
+	SetWriteDeadline(time.Time) error
+	Close() error
+}
+
 func (s *SecureChannel) writeResponse(ctx context.Context, payload []byte) (int, bool, error) {
+	var conn responseConn = s.c
+	if s.respConn != nil {
+		conn = s.respConn
+	}
 	select {
 	case <-ctx.Done():
 		return 0, false, ctx.Err()
@@ -1472,27 +1487,32 @@ func (s *SecureChannel) writeResponse(ctx context.Context, payload []byte) (int,
 
 	deadline, hasDeadline := responseWriteDeadline(ctx, s.cfg.ResponseWriteTimeout, time.Now())
 	if hasDeadline {
-		if err := s.c.SetWriteDeadline(deadline); err != nil {
-			_ = s.c.Close()
+		if err := conn.SetWriteDeadline(deadline); err != nil {
+			_ = conn.Close()
 			return 0, false, err
 		}
 	}
 
-	n, err := s.c.Write(payload)
+	n, err := conn.Write(payload)
 	if err != nil {
-		_ = s.c.Close()
+		_ = conn.Close()
 		var netErr net.Error
 		return n, errors.As(err, &netErr) && netErr.Timeout(), err
 	}
 	if n != len(payload) {
 		err = errors.Errorf("uasc: incomplete response sent len=%d sent=%d", len(payload), n)
-		_ = s.c.Close()
+		_ = conn.Close()
 		return n, false, err
 	}
 	if hasDeadline {
-		if err := s.c.SetWriteDeadline(time.Time{}); err != nil {
-			_ = s.c.Close()
-			return n, false, err
+		if err := conn.SetWriteDeadline(time.Time{}); err != nil {
+			// The whole payload is already written, so the response was
+			// delivered. Clearing the deadline fails like this when the
+			// peer has already read the answer and hung up (e.g. a
+			// GetEndpoints probe), so it must not be reported as a send
+			// failure. The connection can no longer be trusted to be
+			// deadline-free, so still close it.
+			_ = conn.Close()
 		}
 	}
 	return n, false, nil
