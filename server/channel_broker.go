@@ -51,12 +51,20 @@ func (c *channelBroker) receive(ctx context.Context, recv func(context.Context) 
 type channelBroker struct {
 	endpoints map[string]*ua.EndpointDescription
 
-	wg sync.WaitGroup
+	// wg counts the goroutines of the channels registered since the broker
+	// was last opened. It is replaced, under mu, each time the broker is
+	// opened: a close that gave up waiting leaves a goroutine in Wait, and
+	// counting a later connection in the same group would race with it.
+	wg *sync.WaitGroup
 
 	// mu protects concurrent modification of s, secureChannelID, and secureTokenID
 	mu sync.RWMutex
 	// s is a slice of all SecureChannels watched by the channelBroker
 	s map[uint32]*uasc.SecureChannel
+	// closing is set by Close and cleared by open. A connection that arrives
+	// in between is closed, not registered: Close has already been through s
+	// and would neither close it nor, safely, wait for it.
+	closing bool
 
 	// Next Secure Channel ID to issue to a client
 	secureChannelID uint32
@@ -90,6 +98,7 @@ func newChannelBroker(logger Logger, responseWriteTimeout, dispatchTimeout time.
 	return &channelBroker{
 		endpoints:            make(map[string]*ua.EndpointDescription),
 		s:                    make(map[uint32]*uasc.SecureChannel),
+		wg:                   new(sync.WaitGroup),
 		msgChan:              make(chan *uasc.MessageBody),
 		secureChannelID:      uint32(rng.Int31()),
 		secureTokenID:        uint32(rng.Int31()),
@@ -181,11 +190,21 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 	}
 
 	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		if c.logger != nil {
+			c.logger.Warn("closing a connection that arrived after the server began to close")
+		}
+		conn.Close()
+		sc.Close()
+		return nil
+	}
 	c.s[secureChannelID] = sc
 	channelCount := len(c.s)
-	c.wg.Add(1)
+	wg := c.wg
+	wg.Add(1)
 	c.mu.Unlock()
-	defer c.wg.Done()
+	defer wg.Done()
 	// Logger callbacks are external code and must not run under the broker lock.
 	emitDiagInfo(c.logger, diagPayload{
 		Event:           "channel_registered",
@@ -274,11 +293,25 @@ outer:
 	return nil
 }
 
+// open lets the broker register connections. A new broker is open. One that
+// has been closed registers nothing until its server is started again and
+// calls this, however its Close ended.
+func (c *channelBroker) open() {
+	c.mu.Lock()
+	if c.closing {
+		c.closing = false
+		c.wg = new(sync.WaitGroup)
+	}
+	c.mu.Unlock()
+}
+
 // Close gracefully closes all secure channels
 // todo(fs): use ctx
 func (c *channelBroker) Close() error {
 	var err error
 	c.mu.Lock()
+	c.closing = true
+	wg := c.wg
 	for _, s := range c.s {
 		s.Close()
 	}
@@ -288,7 +321,7 @@ func (c *channelBroker) Close() error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		c.wg.Wait()
+		wg.Wait()
 	}()
 	select {
 	case <-done:
