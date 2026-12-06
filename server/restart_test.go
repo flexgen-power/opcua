@@ -43,7 +43,8 @@ func TestAServerStartedAgainAfterCloseServesClients(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Gone before the second close, which would otherwise wait for it too.
+	// The first close counted this connection; the restarted server starts a
+	// new count, so it would not wait for it. Close it so it does not leak.
 	connected.Close()
 
 	if err := s.Start(ctx); err != nil {
