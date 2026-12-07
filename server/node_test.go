@@ -165,3 +165,45 @@ func TestAttributeReadsLeaveStoredValuesUnchanged(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint32(ua.NodeClassVariable), nodeClass.Value.Value.Value())
 }
+
+// Text stored after construction, through SetAttribute or SetDescription, reads
+// back with its encoding mask set: a Read encodes a LocalizedText by its mask.
+func TestLocalizedTextStoredAfterConstructionIsMasked(t *testing.T) {
+	srv := New()
+	ns := NewNodeNameSpace(srv, "text")
+	node := ns.AddNode(NewVariableNode(ua.NewStringNodeID(ns.ID(), "pump"), "pump", int32(0)))
+	unmasked := &ua.LocalizedText{Text: "Pump 1"}
+	if err := node.SetAttribute(ua.AttributeIDDisplayName, DataValueFromValue(unmasked)); err != nil {
+		t.Fatalf("SetAttribute: %v", err)
+	}
+	node.SetDescription("Main feeder", "en")
+	for attr, want := range map[ua.AttributeID]ua.LocalizedText{
+		ua.AttributeIDDisplayName: {EncodingMask: ua.LocalizedTextText, Text: "Pump 1"},
+		ua.AttributeIDDescription: {EncodingMask: ua.LocalizedTextText | ua.LocalizedTextLocale, Text: "Main feeder", Locale: "en"},
+	} {
+		got, ok := ns.Attribute(node.ID(), attr).Value.Value().(*ua.LocalizedText)
+		if !ok || *got != want {
+			t.Errorf("attribute %v reads %+v, want %+v", attr, got, want)
+		}
+	}
+	if unmasked.EncodingMask != 0 {
+		t.Error("SetAttribute changed the caller's LocalizedText")
+	}
+}
+
+// A client Write can store any type in DisplayName or Description. The
+// accessors return empty text for it rather than panic.
+func TestLocalizedTextAccessorsTolerateOtherTypes(t *testing.T) {
+	node := NewVariableNode(ua.NewStringNodeID(1, "odd"), "odd", int32(0))
+	for _, attr := range []ua.AttributeID{ua.AttributeIDDisplayName, ua.AttributeIDDescription} {
+		if err := node.SetAttribute(attr, DataValueFromValue("not localized")); err != nil {
+			t.Fatalf("SetAttribute: %v", err)
+		}
+	}
+	if got := node.DisplayName(); *got != (ua.LocalizedText{}) {
+		t.Errorf("DisplayName = %+v, want empty", got)
+	}
+	if got := node.Description(); *got != (ua.LocalizedText{}) {
+		t.Errorf("Description = %+v, want empty", got)
+	}
+}

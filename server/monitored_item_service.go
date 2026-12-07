@@ -213,6 +213,9 @@ func (s *MonitoredItemService) deliverSample(p pendingNotification, changed bool
 	lock := s.nodeLock(p.node.String())
 	lock.Lock()
 	defer lock.Unlock()
+	if p.item != nil && p.item.isDeleted() {
+		return
+	}
 	var value *ua.DataValue
 	if changed {
 		value = s.readValue(p)
@@ -225,6 +228,44 @@ func (s *MonitoredItemService) deliverSample(p pendingNotification, changed bool
 	}
 
 	p.sub.Notify(&ua.MonitoredItemNotification{ClientHandle: p.clientHandle, Value: value})
+}
+
+// minimumSamplingIntervalSource is implemented by namespaces that can report a
+// node's MinimumSamplingInterval from any goroutine. CreateMonitoredItems runs on
+// a request goroutine, and a namespace's Attribute may read state the
+// application writes without a lock (MapNamespace does), so the floor is only
+// looked up through this interface.
+type minimumSamplingIntervalSource interface {
+	MinimumSamplingInterval(id *ua.NodeID) (float64, bool)
+}
+
+func (s *MonitoredItemService) nodeMinimumSamplingInterval(id *ua.NodeID) (float64, bool) {
+	ns, err := s.SubService.srv.Namespace(int(id.Namespace()))
+	if err != nil {
+		return 0, false
+	}
+	src, ok := ns.(minimumSamplingIntervalSource)
+	if !ok {
+		return 0, false
+	}
+	return src.MinimumSamplingInterval(id)
+}
+
+// initialNotification delivers a new item's first value to that item only. A
+// change notification would reach every item on the node and restart their
+// sampling windows, holding back a real change that follows.
+func (s *MonitoredItemService) initialNotification(item *MonitoredItem) {
+	n := item.Req.ItemToMonitor.NodeID
+	ns, err := s.SubService.srv.Namespace(int(n.Namespace()))
+	s.deliverSample(pendingNotification{
+		item:         item,
+		sub:          item.Sub,
+		clientHandle: item.Req.RequestedParameters.ClientHandle,
+		node:         n,
+		attributeID:  item.Req.ItemToMonitor.AttributeID,
+		indexRange:   item.Req.ItemToMonitor.IndexRange,
+		ns:           namespaceLookup{ns: ns, err: err},
+	}, true)
 }
 
 func (s *MonitoredItemService) readValue(p pendingNotification) *ua.DataValue {
@@ -300,6 +341,12 @@ type MonitoredItem struct {
 	sampleTimer    *time.Timer
 }
 
+func (item *MonitoredItem) isDeleted() bool {
+	item.sampleMu.Lock()
+	defer item.sampleMu.Unlock()
+	return item.deleted
+}
+
 func (item *MonitoredItem) stopSampling() {
 	item.sampleMu.Lock()
 	defer item.sampleMu.Unlock()
@@ -352,7 +399,8 @@ func reviseSamplingInterval(requested, publishing, minimum float64) float64 {
 	if !(minimum >= 0) || math.IsInf(minimum, 0) {
 		minimum = 0
 	}
-	return min(max(requested, minimum), maxPublishingInterval)
+	// Cap the request, not the floor: a declared minimum above the cap still holds.
+	return max(min(requested, maxPublishingInterval), minimum)
 }
 
 // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.2
@@ -400,13 +448,12 @@ func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua
 			continue
 		}
 		// The server floor covers every item, including one whose node does not
-		// exist yet; a node's own MinimumSamplingInterval can only raise it.
+		// exist yet; a node's own MinimumSamplingInterval can only raise it, and
+		// applies to its Value attribute only (Part 3 §5.6.2).
 		minimum := s.SubService.srv.cfg.minimumSamplingInterval
-		if ns, err := s.SubService.srv.Namespace(int(item.ItemToMonitor.NodeID.Namespace())); err == nil {
-			if value := ns.Attribute(item.ItemToMonitor.NodeID, ua.AttributeIDMinimumSamplingInterval); value != nil && value.Value != nil {
-				if node, ok := value.Value.Value().(float64); ok && node > minimum && !math.IsInf(node, 1) {
-					minimum = node
-				}
+		if item.ItemToMonitor.AttributeID == ua.AttributeIDValue {
+			if node, ok := s.nodeMinimumSamplingInterval(item.ItemToMonitor.NodeID); ok && node > minimum && !math.IsInf(node, 1) {
+				minimum = node
 			}
 		}
 		intervals[i] = reviseSamplingInterval(item.RequestedParameters.SamplingInterval, sub.RevisedPublishingInterval, minimum)
@@ -471,10 +518,9 @@ func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua
 			RevisedQueueSize:        1,
 			FilterResult:            ua.NewExtensionObject(nil),
 		}
-		// do an initial update for the nodeids in the background.
-		// These lock the mutex so we can't do them inline here.
-		// This will cause them to happen once we unlock.
-		go s.ChangeNotification(nodeid)
+		// Deliver the initial value in the background, since it reads the
+		// namespace and that must not happen under Mu.
+		go s.initialNotification(&item)
 
 	}
 

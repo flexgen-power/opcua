@@ -167,13 +167,15 @@ func (n *Node) sanitize() {
 	}
 	if n.DisplayName().Text == "" {
 		n.SetDisplayName(n.BrowseName().Name, "")
-	} else if lt, ok := n.attr[ua.AttributeIDDisplayName].Value.Value().(*ua.LocalizedText); ok {
+	} else {
 		// A Read encodes the stored text by its mask, and DisplayName only
-		// sets the mask on a copy, so set it here before the node is shared.
-		lt.UpdateMask()
+		// sets the mask on a copy, so store a masked copy before the node is shared.
+		n.attr[ua.AttributeIDDisplayName] = maskedText(n.attr[ua.AttributeIDDisplayName])
 	}
 	if n.attr[ua.AttributeIDDescription] == nil {
 		n.SetDescription("", "")
+	} else {
+		n.attr[ua.AttributeIDDescription] = maskedText(n.attr[ua.AttributeIDDescription])
 	}
 	//if n.attr[ua.AttributeIDDataType] == nil {
 	//n.attr[ua.AttributeIDDataType] = ua.MustVariant(ua.NewTwoByteExpandedNodeID(0))
@@ -237,11 +239,49 @@ func (n *Node) SetAttribute(id ua.AttributeID, val *ua.DataValue) error {
 		n.val = func() *ua.DataValue {
 			return val
 		}
+	case ua.AttributeIDDisplayName, ua.AttributeIDDescription:
+		n.attr[id] = maskedText(val)
 	default:
 		n.attr[id] = val
 	}
 
 	return nil
+}
+
+// maskedText returns val with its LocalizedText's encoding mask set, on a copy.
+// A Read encodes a LocalizedText by its mask alone, so text stored without one
+// (by the application or a client Write) would otherwise read back as empty.
+func maskedText(val *ua.DataValue) *ua.DataValue {
+	if val == nil || val.Value == nil {
+		return val
+	}
+	lt, ok := val.Value.Value().(*ua.LocalizedText)
+	if !ok || lt == nil {
+		return val
+	}
+	text := *lt
+	text.UpdateMask()
+	dv := *val
+	dv.Value = ua.MustVariant(&text)
+	return &dv
+}
+
+// localizedText returns a masked copy of a stored LocalizedText attribute, or
+// empty text if the attribute is missing or holds another type (the Write
+// service stores client values unvalidated).
+func (n *Node) localizedText(id ua.AttributeID) *ua.LocalizedText {
+	v := n.storedAttr(id)
+	if v == nil || v.Value == nil {
+		return &ua.LocalizedText{}
+	}
+	lt, ok := v.Value.Value().(*ua.LocalizedText)
+	if !ok || lt == nil {
+		return &ua.LocalizedText{}
+	}
+	// Set the mask on a copy: the stored text is shared with every other read.
+	val := *lt
+	val.UpdateMask()
+	return &val
 }
 
 func (n *Node) BrowseName() *ua.QualifiedName {
@@ -259,14 +299,7 @@ func (n *Node) SetBrowseName(s string) {
 }
 
 func (n *Node) DisplayName() *ua.LocalizedText {
-	v := n.storedAttr(ua.AttributeIDDisplayName)
-	if v == nil || v.Value.Value() == nil {
-		return &ua.LocalizedText{}
-	}
-	// Set the mask on a copy: the stored text is shared with every other read.
-	val := *v.Value.Value().(*ua.LocalizedText)
-	val.UpdateMask()
-	return &val
+	return n.localizedText(ua.AttributeIDDisplayName)
 }
 
 func (n *Node) SetDisplayName(text, locale string) {
@@ -278,17 +311,15 @@ func (n *Node) SetDisplayName(text, locale string) {
 }
 
 func (n *Node) Description() *ua.LocalizedText {
-	v := n.storedAttr(ua.AttributeIDDescription)
-	if v == nil || v.Value.Value() == nil {
-		return &ua.LocalizedText{}
-	}
-	return v.Value.Value().(*ua.LocalizedText)
+	return n.localizedText(ua.AttributeIDDescription)
 }
 
 func (n *Node) SetDescription(text, locale string) {
+	lt := &ua.LocalizedText{Text: text, Locale: locale}
+	lt.UpdateMask()
 	n.attrMu.Lock()
 	defer n.attrMu.Unlock()
-	n.attr[ua.AttributeIDDescription] = DataValueFromValue(&ua.LocalizedText{Text: text, Locale: locale})
+	n.attr[ua.AttributeIDDescription] = DataValueFromValue(lt)
 }
 
 func (n *Node) DataType() *ua.ExpandedNodeID {
@@ -355,9 +386,6 @@ func (n *Node) AddObject(o *Node) *Node {
 		attr: attr,
 		refs: o.referenceSnapshot(),
 	}
-	if n.attr == nil {
-		n.attr = Attributes{}
-	}
 	nn.SetNodeClass(ua.NodeClassObject)
 	n.appendReference(refs.Organizes(nn.id, nn.BrowseName().Name, nn.DisplayName().Text, nn.DataType()))
 	return n.ns.AddNode(nn)
@@ -370,9 +398,6 @@ func (n *Node) AddVariable(o *Node) *Node {
 		attr: attr,
 		refs: o.referenceSnapshot(),
 		val:  val,
-	}
-	if n.attr == nil {
-		n.attr = Attributes{}
 	}
 	nn.SetNodeClass(ua.NodeClassVariable)
 	n.appendReference(refs.Organizes(nn.id, nn.BrowseName().Name, nn.DisplayName().Text, nn.DataType()))

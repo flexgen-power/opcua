@@ -22,6 +22,7 @@ func TestReviseSamplingInterval(t *testing.T) {
 		{"unbounded", 0, 100, 0, 0},
 		{"nan", math.NaN(), 100, 1000, 1000},
 		{"infinity", math.Inf(1), 100, 1000, maxPublishingInterval},
+		{"floor above cap", 100, 100, 2 * maxPublishingInterval, 2 * maxPublishingInterval},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := reviseSamplingInterval(tc.requested, tc.publishing, tc.minimum); got != tc.want {
@@ -30,6 +31,12 @@ func TestReviseSamplingInterval(t *testing.T) {
 		})
 	}
 }
+
+// testSampling is long against the work a test does inside one window (a
+// burst of in-memory change notifications), so a slow or -race runner cannot
+// let a window close early. Lower bounds on delivery time are measured from
+// before the window opened, so they hold however slowly the test runs.
+const testSampling = 500 * time.Millisecond
 
 func TestSamplingCoalescesFinalUpdateAndStopsOnDeletion(t *testing.T) {
 	srv := New()
@@ -42,14 +49,14 @@ func TestSamplingCoalescesFinalUpdateAndStopsOnDeletion(t *testing.T) {
 	sub := NewSubscription()
 	monitorNode(srv, sub, 1, node.ID(), 42)
 	item := srv.MonitoredItemService.Nodes[node.ID().String()][0]
-	item.sampleInterval = 100 * time.Millisecond
+	item.sampleInterval = testSampling
 	srv.MonitoredItemService.Items[item.ID] = item
 	srv.MonitoredItemService.Subs[sub.ID] = []*MonitoredItem{item}
 	t.Cleanup(func() { srv.MonitoredItemService.DeleteMonitoredItem(item.ID) })
 
+	opened := time.Now()
 	srv.ChangeNotification(node.ID())
 	sub.drainPending(make(map[uint32]*ua.MonitoredItemNotification))
-	start := time.Now()
 	for i := int32(1); i <= 100; i++ {
 		value.Store(i)
 		srv.ChangeNotification(node.ID())
@@ -57,18 +64,12 @@ func TestSamplingCoalescesFinalUpdateAndStopsOnDeletion(t *testing.T) {
 	if got := sub.PendingNotifications(); got != 0 {
 		t.Fatalf("%d notifications before the sampling interval", got)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for sub.PendingNotifications() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if got, ok := pendingValue(t, sub, 42); !ok || got != 100 {
-		t.Fatalf("final update = %d (present %v), want 100", got, ok)
-	}
-	if time.Since(start) < 90*time.Millisecond {
-		t.Fatal("deferred sample arrived too early")
+	waitForPendingValue(t, sub, 42, 100)
+	if time.Since(opened) < testSampling {
+		t.Fatal("deferred sample arrived before the window closed")
 	}
 	sub.drainPending(make(map[uint32]*ua.MonitoredItemNotification))
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(testSampling + testSampling/2)
 	if got := sub.PendingNotifications(); got != 0 {
 		t.Fatalf("%d extra notifications without another change", got)
 	}
@@ -78,7 +79,7 @@ func TestSamplingCoalescesFinalUpdateAndStopsOnDeletion(t *testing.T) {
 	value.Store(101)
 	srv.ChangeNotification(node.ID())
 	srv.MonitoredItemService.DeleteMonitoredItem(item.ID)
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(testSampling + testSampling/2)
 	if got := sub.PendingNotifications(); got != 0 {
 		t.Fatalf("deleted item delivered %d pending notifications", got)
 	}
@@ -95,7 +96,7 @@ func TestSamplingRetainsFinalUpdateAcrossConsecutiveWindows(t *testing.T) {
 	sub := NewSubscription()
 	monitorNode(srv, sub, 1, node.ID(), 42)
 	item := srv.MonitoredItemService.Nodes[node.ID().String()][0]
-	item.sampleInterval = 100 * time.Millisecond
+	item.sampleInterval = testSampling
 	srv.MonitoredItemService.Items[item.ID] = item
 	srv.MonitoredItemService.Subs[sub.ID] = []*MonitoredItem{item}
 	t.Cleanup(func() { srv.MonitoredItemService.DeleteMonitoredItem(item.ID) })
@@ -112,13 +113,7 @@ func TestSamplingRetainsFinalUpdateAcrossConsecutiveWindows(t *testing.T) {
 		if got := sub.PendingNotifications(); got != 0 {
 			t.Fatalf("window ending %d: %d notifications before the sampling interval", final, got)
 		}
-		deadline := time.Now().Add(2 * time.Second)
-		for sub.PendingNotifications() == 0 && time.Now().Before(deadline) {
-			time.Sleep(time.Millisecond)
-		}
-		if got, ok := pendingValue(t, sub, 42); !ok || got != final {
-			t.Fatalf("window ending %d delivered %d (present %v)", final, got, ok)
-		}
+		waitForPendingValue(t, sub, 42, final)
 		sub.drainPending(make(map[uint32]*ua.MonitoredItemNotification))
 	}
 }
@@ -158,7 +153,7 @@ func TestDeferredSamplesDoNotReadNameSpaceOnTimer(t *testing.T) {
 	sub := NewSubscription()
 	monitorNode(srv, sub, 1, node.ID(), 42)
 	item := srv.MonitoredItemService.Nodes[node.ID().String()][0]
-	item.sampleInterval = 100 * time.Millisecond
+	item.sampleInterval = testSampling
 	t.Cleanup(item.stopSampling)
 
 	write := func(v int32) {
@@ -209,7 +204,7 @@ func TestDeferredSamplesDoNotReadMapNamespaceOnTimer(t *testing.T) {
 // waitForPendingValue waits for the final update of a burst to arrive.
 func waitForPendingValue(t *testing.T, sub *Subscription, clientHandle uint32, want int32) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(4 * testSampling)
 	for {
 		got, ok := pendingValue(t, sub, clientHandle)
 		if ok && got == want {
@@ -373,5 +368,111 @@ func TestServerMinimumSamplingIntervalIgnoresInvalidValues(t *testing.T) {
 				t.Fatalf("result %+v, want StatusOK with revised interval 2000", r)
 			}
 		})
+	}
+}
+
+// A node's MinimumSamplingInterval governs its Value attribute only: an item
+// on another attribute of the same node gets just the server-wide floor.
+func TestNodeMinimumSamplingIntervalAppliesToValueOnly(t *testing.T) {
+	srv := New(MinimumSamplingInterval(50))
+	srv.initHandlers()
+	sess := srv.sb.NewSession()
+	subID := createTestSubscription(t, srv, sess)
+	ns := NewNodeNameSpace(srv, "sampling")
+	node := NewVariableNode(ua.NewStringNodeID(ns.ID(), "floor"), "floor", int32(0))
+	if err := node.SetAttribute(ua.AttributeIDMinimumSamplingInterval, DataValueFromValue(1000.0)); err != nil {
+		t.Fatalf("SetAttribute: %v", err)
+	}
+	ns.AddNode(node)
+	monitor := func(handle uint32, attr ua.AttributeID, interval float64) *ua.MonitoredItemCreateRequest {
+		return &ua.MonitoredItemCreateRequest{
+			ItemToMonitor:       &ua.ReadValueID{NodeID: node.ID(), AttributeID: attr},
+			MonitoringMode:      ua.MonitoringModeReporting,
+			RequestedParameters: &ua.MonitoringParameters{ClientHandle: handle, SamplingInterval: interval},
+		}
+	}
+	resp, err := srv.MonitoredItemService.CreateMonitoredItems(nil, &ua.CreateMonitoredItemsRequest{
+		RequestHeader:  &ua.RequestHeader{AuthenticationToken: sess.AuthTokenID},
+		SubscriptionID: subID,
+		ItemsToCreate: []*ua.MonitoredItemCreateRequest{
+			monitor(1, ua.AttributeIDValue, 100),
+			monitor(2, ua.AttributeIDDisplayName, 100),
+			monitor(3, ua.AttributeIDDisplayName, 10),
+		},
+	}, 0)
+	if err != nil {
+		t.Fatalf("CreateMonitoredItems: %v", err)
+	}
+	for i, want := range []float64{1000, 100, 50} {
+		if got := resp.(*ua.CreateMonitoredItemsResponse).Results[i].RevisedSamplingInterval; got != want {
+			t.Fatalf("item %d revised to %v, want %v", i+1, got, want)
+		}
+	}
+}
+
+// Creating an item delivers the node's current value to that item only. An
+// item already watching the node keeps its sampling window, so a change that
+// follows reaches it at once rather than after another full interval.
+func TestCreatingAnItemLeavesOtherItemsSamplingWindows(t *testing.T) {
+	srv := New()
+	srv.initHandlers()
+	sess := srv.sb.NewSession()
+	// A registered subscription whose publish loop is not running, so the test
+	// reads its pending notifications without the loop taking them first.
+	sub := NewSubscription()
+	sub.ID, sub.Session, sub.RevisedPublishingInterval = 7, sess, 1000
+	subID := sub.ID
+	srv.SubscriptionService.Mu.Lock()
+	srv.SubscriptionService.Subs[subID] = sub
+	srv.SubscriptionService.Mu.Unlock()
+	t.Cleanup(func() {
+		srv.MonitoredItemService.Mu.Lock()
+		var ids []uint32
+		for _, item := range srv.MonitoredItemService.Subs[subID] {
+			ids = append(ids, item.ID)
+		}
+		srv.MonitoredItemService.Mu.Unlock()
+		for _, id := range ids {
+			srv.MonitoredItemService.DeleteMonitoredItem(id)
+		}
+	})
+	ns := NewNodeNameSpace(srv, "sampling")
+	node := ns.AddNode(NewVariableNode(ua.NewStringNodeID(ns.ID(), "value"), "value", int32(0)))
+	create := func(handle uint32) {
+		t.Helper()
+		_, err := srv.MonitoredItemService.CreateMonitoredItems(nil, &ua.CreateMonitoredItemsRequest{
+			RequestHeader:  &ua.RequestHeader{AuthenticationToken: sess.AuthTokenID},
+			SubscriptionID: subID,
+			ItemsToCreate: []*ua.MonitoredItemCreateRequest{{
+				ItemToMonitor:  &ua.ReadValueID{NodeID: node.ID(), AttributeID: ua.AttributeIDValue},
+				MonitoringMode: ua.MonitoringModeReporting,
+				RequestedParameters: &ua.MonitoringParameters{
+					ClientHandle:     handle,
+					SamplingInterval: float64(testSampling / time.Millisecond),
+				},
+			}},
+		}, 0)
+		if err != nil {
+			t.Fatalf("CreateMonitoredItems: %v", err)
+		}
+	}
+
+	create(1)
+	waitForPendingValue(t, sub, 1, 0)
+	// Let item 1's window close, so its next change is due at once.
+	time.Sleep(testSampling + testSampling/2)
+	sub.drainPending(make(map[uint32]*ua.MonitoredItemNotification))
+
+	create(2)
+	waitForPendingValue(t, sub, 2, 0)
+	if _, ok := pendingValue(t, sub, 1); ok {
+		t.Fatal("creating item 2 sent item 1 a notification without a change")
+	}
+	if err := node.SetAttribute(ua.AttributeIDValue, DataValueFromValue(int32(1))); err != nil {
+		t.Fatalf("SetAttribute: %v", err)
+	}
+	srv.ChangeNotification(node.ID())
+	if got, ok := pendingValue(t, sub, 1); !ok || got != 1 {
+		t.Fatalf("item 1 after the change = %d (present %v), want 1 at once", got, ok)
 	}
 }

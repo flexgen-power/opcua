@@ -206,6 +206,22 @@ func (as *NodeNameSpace) Node(id *ua.NodeID) *Node {
 	return n
 }
 
+// MinimumSamplingInterval returns the node's declared MinimumSamplingInterval in
+// milliseconds. It reads only the node's locked attribute store, so the server
+// may call it from any goroutine.
+func (as *NodeNameSpace) MinimumSamplingInterval(id *ua.NodeID) (float64, bool) {
+	n := as.Node(id)
+	if n == nil {
+		return 0, false
+	}
+	v := n.storedAttr(ua.AttributeIDMinimumSamplingInterval)
+	if v == nil || v.Value == nil {
+		return 0, false
+	}
+	ms, ok := v.Value.Value().(float64)
+	return ms, ok
+}
+
 func (as *NodeNameSpace) Objects() *Node {
 	of := ua.NewNumericNodeID(as.id, id.ObjectsFolder)
 	return as.Node(of)
