@@ -65,8 +65,12 @@ func DataValueFromValue(val any) *ua.DataValue {
 	}
 }
 
+// Attribute, Access, Value and SetAttribute may be called on a Node from any
+// goroutine: Read requests and subscription deliveries read a node on the
+// server's goroutines while the application changes it.
 type Node struct {
 	id     *ua.NodeID
+	attrMu sync.RWMutex // guards attr and val; never held while calling the value function
 	attr   Attributes
 	refsMu sync.RWMutex
 	refs   References
@@ -163,9 +167,15 @@ func (n *Node) sanitize() {
 	}
 	if n.DisplayName().Text == "" {
 		n.SetDisplayName(n.BrowseName().Name, "")
+	} else {
+		// A Read encodes the stored text by its mask, and DisplayName only
+		// sets the mask on a copy, so store a masked copy before the node is shared.
+		n.attr[ua.AttributeIDDisplayName] = maskedText(n.attr[ua.AttributeIDDisplayName])
 	}
 	if n.attr[ua.AttributeIDDescription] == nil {
 		n.SetDescription("", "")
+	} else {
+		n.attr[ua.AttributeIDDescription] = maskedText(n.attr[ua.AttributeIDDescription])
 	}
 	//if n.attr[ua.AttributeIDDataType] == nil {
 	//n.attr[ua.AttributeIDDataType] = ua.MustVariant(ua.NewTwoByteExpandedNodeID(0))
@@ -177,27 +187,40 @@ func (n *Node) ID() *ua.NodeID {
 }
 
 func (n *Node) Value() *ua.DataValue {
-	if n.val == nil {
+	vf := n.valueFunc()
+	if vf == nil {
 		return nil
 	}
-	return n.val()
+	return vf()
+}
+
+// valueFunc returns the value function, to be called without attrMu held.
+func (n *Node) valueFunc() ValueFunc {
+	n.attrMu.RLock()
+	defer n.attrMu.RUnlock()
+	return n.val
+}
+
+// storedAttr returns the stored value of an attribute other than Value.
+func (n *Node) storedAttr(id ua.AttributeID) *ua.DataValue {
+	n.attrMu.RLock()
+	defer n.attrMu.RUnlock()
+	return n.attr[id]
 }
 
 func (n *Node) Attribute(id ua.AttributeID) (*AttrValue, error) {
 	switch {
 	case id == ua.AttributeIDValue:
-		if n.val != nil {
-			val := n.val()
+		if vf := n.valueFunc(); vf != nil {
+			val := vf()
 			if val == nil {
 				return nil, ua.StatusBadAttributeIDInvalid
 			}
 			return NewAttrValue(val), nil
 		}
 		return nil, ua.StatusBadAttributeIDInvalid
-	case n.attr == nil:
-		return nil, ua.StatusBadAttributeIDInvalid
 	default:
-		if v := n.attr[id]; v != nil {
+		if v := n.storedAttr(id); v != nil {
 			return NewAttrValue(v), nil
 		}
 		return nil, ua.StatusBadAttributeIDInvalid
@@ -205,6 +228,8 @@ func (n *Node) Attribute(id ua.AttributeID) (*AttrValue, error) {
 }
 
 func (n *Node) SetAttribute(id ua.AttributeID, val *ua.DataValue) error {
+	n.attrMu.Lock()
+	defer n.attrMu.Unlock()
 
 	switch id {
 	case ua.AttributeIDValue:
@@ -214,6 +239,8 @@ func (n *Node) SetAttribute(id ua.AttributeID, val *ua.DataValue) error {
 		n.val = func() *ua.DataValue {
 			return val
 		}
+	case ua.AttributeIDDisplayName, ua.AttributeIDDescription:
+		n.attr[id] = maskedText(val)
 	default:
 		n.attr[id] = val
 	}
@@ -221,8 +248,44 @@ func (n *Node) SetAttribute(id ua.AttributeID, val *ua.DataValue) error {
 	return nil
 }
 
+// maskedText returns val with its LocalizedText's encoding mask set, on a copy.
+// A Read encodes a LocalizedText by its mask alone, so text stored without one
+// (by the application or a client Write) would otherwise read back as empty.
+func maskedText(val *ua.DataValue) *ua.DataValue {
+	if val == nil || val.Value == nil {
+		return val
+	}
+	lt, ok := val.Value.Value().(*ua.LocalizedText)
+	if !ok || lt == nil {
+		return val
+	}
+	text := *lt
+	text.UpdateMask()
+	dv := *val
+	dv.Value = ua.MustVariant(&text)
+	return &dv
+}
+
+// localizedText returns a masked copy of a stored LocalizedText attribute, or
+// empty text if the attribute is missing or holds another type (the Write
+// service stores client values unvalidated).
+func (n *Node) localizedText(id ua.AttributeID) *ua.LocalizedText {
+	v := n.storedAttr(id)
+	if v == nil || v.Value == nil {
+		return &ua.LocalizedText{}
+	}
+	lt, ok := v.Value.Value().(*ua.LocalizedText)
+	if !ok || lt == nil {
+		return &ua.LocalizedText{}
+	}
+	// Set the mask on a copy: the stored text is shared with every other read.
+	val := *lt
+	val.UpdateMask()
+	return &val
+}
+
 func (n *Node) BrowseName() *ua.QualifiedName {
-	v := n.attr[ua.AttributeIDBrowseName]
+	v := n.storedAttr(ua.AttributeIDBrowseName)
 	if v == nil || v.Value.Value() == nil {
 		return &ua.QualifiedName{}
 	}
@@ -230,35 +293,33 @@ func (n *Node) BrowseName() *ua.QualifiedName {
 }
 
 func (n *Node) SetBrowseName(s string) {
+	n.attrMu.Lock()
+	defer n.attrMu.Unlock()
 	n.attr[ua.AttributeIDBrowseName] = DataValueFromValue(&ua.QualifiedName{Name: s})
 }
 
 func (n *Node) DisplayName() *ua.LocalizedText {
-	v := n.attr[ua.AttributeIDDisplayName]
-	if v == nil || v.Value.Value() == nil {
-		return &ua.LocalizedText{}
-	}
-	val := v.Value.Value().(*ua.LocalizedText)
-	val.UpdateMask()
-	return val
+	return n.localizedText(ua.AttributeIDDisplayName)
 }
 
 func (n *Node) SetDisplayName(text, locale string) {
 	lt := &ua.LocalizedText{Text: text, Locale: locale}
 	lt.UpdateMask()
+	n.attrMu.Lock()
+	defer n.attrMu.Unlock()
 	n.attr[ua.AttributeIDDisplayName] = DataValueFromValue(lt)
 }
 
 func (n *Node) Description() *ua.LocalizedText {
-	v := n.attr[ua.AttributeIDDescription]
-	if v == nil || v.Value.Value() == nil {
-		return &ua.LocalizedText{}
-	}
-	return v.Value.Value().(*ua.LocalizedText)
+	return n.localizedText(ua.AttributeIDDescription)
 }
 
 func (n *Node) SetDescription(text, locale string) {
-	n.attr[ua.AttributeIDDescription] = DataValueFromValue(&ua.LocalizedText{Text: text, Locale: locale})
+	lt := &ua.LocalizedText{Text: text, Locale: locale}
+	lt.UpdateMask()
+	n.attrMu.Lock()
+	defer n.attrMu.Unlock()
+	n.attr[ua.AttributeIDDescription] = DataValueFromValue(lt)
 }
 
 func (n *Node) DataType() *ua.ExpandedNodeID {
@@ -266,7 +327,7 @@ func (n *Node) DataType() *ua.ExpandedNodeID {
 		log.Printf("n was nil!")
 		return ua.NewTwoByteExpandedNodeID(0)
 	}
-	v := n.attr[ua.AttributeIDDataType]
+	v := n.storedAttr(ua.AttributeIDDataType)
 	if v == nil || v.Value.Value() == nil {
 		// if we have a type definition, return that?
 		for _, r := range n.referenceSnapshot() {
@@ -296,11 +357,13 @@ func (n *Node) DataType() *ua.ExpandedNodeID {
 }
 
 func (n *Node) SetNodeClass(nc ua.NodeClass) {
+	n.attrMu.Lock()
+	defer n.attrMu.Unlock()
 	n.attr[ua.AttributeIDNodeClass] = DataValueFromValue(uint32(nc))
 }
 
 func (n *Node) NodeClass() ua.NodeClass {
-	v := n.attr[ua.AttributeIDNodeClass]
+	v := n.storedAttr(ua.AttributeIDNodeClass)
 	if v == nil || v.Value.Value() == nil {
 		return ua.NodeClassObject
 	}
@@ -317,13 +380,11 @@ func (n *Node) NodeClass() ua.NodeClass {
 }
 
 func (n *Node) AddObject(o *Node) *Node {
+	attr, _ := o.attrSnapshot()
 	nn := &Node{
 		id:   o.id,
-		attr: maps.Clone(o.attr),
+		attr: attr,
 		refs: o.referenceSnapshot(),
-	}
-	if n.attr == nil {
-		n.attr = Attributes{}
 	}
 	nn.SetNodeClass(ua.NodeClassObject)
 	n.appendReference(refs.Organizes(nn.id, nn.BrowseName().Name, nn.DisplayName().Text, nn.DataType()))
@@ -331,14 +392,12 @@ func (n *Node) AddObject(o *Node) *Node {
 }
 
 func (n *Node) AddVariable(o *Node) *Node {
+	attr, val := o.attrSnapshot()
 	nn := &Node{
 		id:   o.id,
-		attr: maps.Clone(o.attr),
+		attr: attr,
 		refs: o.referenceSnapshot(),
-		val:  o.val,
-	}
-	if n.attr == nil {
-		n.attr = Attributes{}
+		val:  val,
 	}
 	nn.SetNodeClass(ua.NodeClassVariable)
 	n.appendReference(refs.Organizes(nn.id, nn.BrowseName().Name, nn.DisplayName().Text, nn.DataType()))
@@ -372,6 +431,13 @@ func (n *Node) appendReference(ref *ua.ReferenceDescription) {
 	n.refsMu.Lock()
 	n.refs = append(n.refs, ref)
 	n.refsMu.Unlock()
+}
+
+// attrSnapshot copies the attribute map and returns the value function.
+func (n *Node) attrSnapshot() (Attributes, ValueFunc) {
+	n.attrMu.RLock()
+	defer n.attrMu.RUnlock()
+	return maps.Clone(n.attr), n.val
 }
 
 func (n *Node) referenceSnapshot() References {

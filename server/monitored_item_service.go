@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -34,8 +35,13 @@ type MonitoredItemService struct {
 	// it after one that read a newer value, leaving the stale value as "latest" in
 	// a subscriber's publish queue. Never acquire Mu while holding one of these --
 	// lock ordering here is always nodeLocks entry, then (separately, inside
-	// collectNotifications) Mu, never the reverse. The only lock taken while a
-	// node lock is held is a subscription's leaf pendingMu.
+	// collectNotifications) Mu, never the reverse. Apart from whatever the
+	// namespace's attribute read and the logger take, the only locks taken while
+	// a node lock is held are the monitored item's sampleMu (in sampleReady) and
+	// then a subscription's leaf pendingMu (in Notify), one after the other.
+	// Neither is held while acquiring Mu or a node lock; DeleteMonitoredItem
+	// takes sampleMu under Mu. Deferred samples are delivered by deliverSample on
+	// timer goroutines and follow the same order, but never read the namespace.
 	nodeLocks sync.Map // map[string]*sync.Mutex
 }
 
@@ -61,6 +67,7 @@ func (s *MonitoredItemService) DeleteMonitoredItem(id uint32) {
 	if item == nil || item.Req == nil || item.Req.ItemToMonitor == nil || item.Req.ItemToMonitor.NodeID == nil {
 		return
 	}
+	item.stopSampling()
 	nodeid := item.Req.ItemToMonitor.NodeID.String()
 
 	if s == nil || s.Nodes == nil || s.Nodes[nodeid] == nil {
@@ -128,6 +135,7 @@ type namespaceLookup struct {
 // change. It is captured under MonitoredItemService.Mu so that the notification
 // itself can be built and delivered after the lock has been released.
 type pendingNotification struct {
+	item         *MonitoredItem
 	sub          *Subscription
 	clientHandle uint32
 	node         *ua.NodeID
@@ -192,24 +200,82 @@ func (s *MonitoredItemService) ChangeNotifications(nodes []*ua.NodeID) {
 // the per-node lock across the read and the store restores the ordering:
 // whichever delivery for a node runs last re-reads the live value.
 func (s *MonitoredItemService) deliver(p pendingNotification) {
+	s.deliverSample(p, true)
+}
+
+// deliverSample reads the node only when called for a change, on the goroutine
+// that reported it. A sampling timer (changed false) delivers the value read
+// for the last change instead: the application writes its namespace without
+// any lock the server holds, and may report a change while still holding its
+// own (as MapNamespace.SetValue does), so a read on a timer's goroutine would
+// race those writes.
+func (s *MonitoredItemService) deliverSample(p pendingNotification, changed bool) {
 	lock := s.nodeLock(p.node.String())
 	lock.Lock()
 	defer lock.Unlock()
+	if p.item != nil && p.item.isDeleted() {
+		return
+	}
+	var value *ua.DataValue
+	if changed {
+		value = s.readValue(p)
+	}
+	if p.item != nil {
+		var ready bool
+		if value, ready = p.item.sampleReady(s, p, changed, value); !ready {
+			return
+		}
+	}
 
-	val := new(ua.MonitoredItemNotification)
-	val.ClientHandle = p.clientHandle
+	p.sub.Notify(&ua.MonitoredItemNotification{ClientHandle: p.clientHandle, Value: value})
+}
+
+// minimumSamplingIntervalSource is implemented by namespaces that can report a
+// node's MinimumSamplingInterval from any goroutine. CreateMonitoredItems runs on
+// a request goroutine, and a namespace's Attribute may read state the
+// application writes without a lock (MapNamespace does), so the floor is only
+// looked up through this interface.
+type minimumSamplingIntervalSource interface {
+	MinimumSamplingInterval(id *ua.NodeID) (float64, bool)
+}
+
+func (s *MonitoredItemService) nodeMinimumSamplingInterval(id *ua.NodeID) (float64, bool) {
+	ns, err := s.SubService.srv.Namespace(int(id.Namespace()))
+	if err != nil {
+		return 0, false
+	}
+	src, ok := ns.(minimumSamplingIntervalSource)
+	if !ok {
+		return 0, false
+	}
+	return src.MinimumSamplingInterval(id)
+}
+
+// initialNotification delivers a new item's first value to that item only. A
+// change notification would reach every item on the node and restart their
+// sampling windows, holding back a real change that follows.
+func (s *MonitoredItemService) initialNotification(item *MonitoredItem) {
+	n := item.Req.ItemToMonitor.NodeID
+	ns, err := s.SubService.srv.Namespace(int(n.Namespace()))
+	s.deliverSample(pendingNotification{
+		item:         item,
+		sub:          item.Sub,
+		clientHandle: item.Req.RequestedParameters.ClientHandle,
+		node:         n,
+		attributeID:  item.Req.ItemToMonitor.AttributeID,
+		indexRange:   item.Req.ItemToMonitor.IndexRange,
+		ns:           namespaceLookup{ns: ns, err: err},
+	}, true)
+}
+
+func (s *MonitoredItemService) readValue(p pendingNotification) *ua.DataValue {
 	if p.ns.err != nil {
 		if s.SubService.srv.cfg.logger != nil {
 			s.SubService.srv.cfg.logger.Warn("error getting namespace %d: %v", p.node.Namespace(), p.ns.err)
 		}
-		val.Value = &ua.DataValue{}
-		val.Value.Status = ua.StatusBad
-		val.Value.EncodingMask |= ua.DataValueStatusCode
-	} else {
-		val.Value = applyIndexRange(p.ns.ns.Attribute(p.node, p.attributeID), p.indexRange)
+		return &ua.DataValue{Status: ua.StatusBad, EncodingMask: ua.DataValueStatusCode}
 	}
-
-	p.sub.Notify(val)
+	return applyIndexRange(p.ns.ns.Attribute(p.node, p.attributeID), p.indexRange)
 }
 
 // collectNotifications is the locked half of ChangeNotifications: it walks the
@@ -235,6 +301,7 @@ func (s *MonitoredItemService) collectNotifications(nodes []*ua.NodeID, lookups 
 				continue
 			}
 			pending = append(pending, pendingNotification{
+				item:         item,
 				sub:          item.Sub,
 				clientHandle: item.Req.RequestedParameters.ClientHandle,
 				node:         n,
@@ -262,6 +329,78 @@ type MonitoredItem struct {
 
 	//TODO: use this
 	Mode ua.MonitoringMode
+
+	// Sampling state is independent of the service bookkeeping lock: timer
+	// delivery must not take Mu while holding a node's delivery lock.
+	sampleMu       sync.Mutex
+	sampleInterval time.Duration
+	lastSample     time.Time
+	dirty          bool
+	latest         *ua.DataValue // value read for the last change; valid while dirty
+	deleted        bool
+	sampleTimer    *time.Timer
+}
+
+func (item *MonitoredItem) isDeleted() bool {
+	item.sampleMu.Lock()
+	defer item.sampleMu.Unlock()
+	return item.deleted
+}
+
+func (item *MonitoredItem) stopSampling() {
+	item.sampleMu.Lock()
+	defer item.sampleMu.Unlock()
+	item.deleted = true
+	if item.sampleTimer != nil {
+		item.sampleTimer.Stop()
+		item.sampleTimer = nil
+	}
+}
+
+// Keep at most one deferred sample per item: the value read for the last
+// change inside the interval. Its delivery hands on that value rather than
+// reading the node again, so a final update inside the interval is retained
+// even if traffic stops. sampleReady returns the value to deliver, if any.
+func (item *MonitoredItem) sampleReady(s *MonitoredItemService, p pendingNotification, changed bool, value *ua.DataValue) (*ua.DataValue, bool) {
+	item.sampleMu.Lock()
+	defer item.sampleMu.Unlock()
+	if item.deleted {
+		return nil, false
+	}
+	if changed {
+		item.dirty = true
+		item.latest = value
+	}
+	if !item.dirty {
+		return nil, false
+	}
+	now := time.Now()
+	if wait := item.lastSample.Add(item.sampleInterval).Sub(now); wait > 0 {
+		if item.sampleTimer == nil {
+			item.sampleTimer = time.AfterFunc(wait, func() { s.deliverSample(p, false) })
+		}
+		return nil, false
+	}
+	if item.sampleTimer != nil {
+		item.sampleTimer.Stop()
+		item.sampleTimer = nil
+	}
+	item.lastSample = now
+	value = item.latest
+	item.dirty = false
+	item.latest = nil
+	return value, true
+}
+
+func reviseSamplingInterval(requested, publishing, minimum float64) float64 {
+	if requested < 0 || math.IsNaN(requested) {
+		requested = publishing
+	}
+	if !(minimum >= 0) || math.IsInf(minimum, 0) {
+		minimum = 0
+	}
+	// Cap the request, not the floor: a declared minimum above the cap still holds.
+	return max(min(requested, maxPublishingInterval), minimum)
 }
 
 // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.2
@@ -279,9 +418,6 @@ func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua
 	if err != nil {
 		return nil, err
 	}
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-
 	count := len(req.ItemsToCreate)
 
 	res := make([]*ua.MonitoredItemCreateResult, count)
@@ -304,9 +440,39 @@ func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua
 	if sub.Session.AuthTokenID.String() != sess.AuthTokenID.String() {
 		return nil, errors.New("not your subscription, bro")
 	}
+	// Namespace lookup takes the server mutex. Resolve attributes before Mu,
+	// following the same lock order as ChangeNotifications.
+	intervals := make([]float64, count)
+	for i, item := range req.ItemsToCreate {
+		if item == nil || item.ItemToMonitor == nil || item.ItemToMonitor.NodeID == nil || item.RequestedParameters == nil {
+			continue
+		}
+		// The server floor covers every item, including one whose node does not
+		// exist yet; a node's own MinimumSamplingInterval can only raise it, and
+		// applies to its Value attribute only (Part 3 §5.6.2).
+		minimum := s.SubService.srv.cfg.minimumSamplingInterval
+		if item.ItemToMonitor.AttributeID == ua.AttributeIDValue {
+			if node, ok := s.nodeMinimumSamplingInterval(item.ItemToMonitor.NodeID); ok && node > minimum && !math.IsInf(node, 1) {
+				minimum = node
+			}
+		}
+		intervals[i] = reviseSamplingInterval(item.RequestedParameters.SamplingInterval, sub.RevisedPublishingInterval, minimum)
+	}
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.SubService.Mu.Lock()
+	stillExists := s.SubService.Subs[subID] == sub
+	s.SubService.Mu.Unlock()
+	if !stillExists {
+		return nil, ua.StatusBadSubscriptionIDInvalid
+	}
 
 	for i := range req.ItemsToCreate {
 		itemreq := req.ItemsToCreate[i]
+		if itemreq == nil || itemreq.ItemToMonitor == nil || itemreq.ItemToMonitor.NodeID == nil || itemreq.RequestedParameters == nil {
+			res[i] = &ua.MonitoredItemCreateResult{StatusCode: ua.StatusBadInvalidArgument}
+			continue
+		}
 		nodeid := itemreq.ItemToMonitor.NodeID
 		// Part 4 §5.13.2.4: a malformed IndexRange fails this item only. The item
 		// is not registered, so no notifications are ever produced for it.
@@ -318,9 +484,10 @@ func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua
 			continue
 		}
 		item := MonitoredItem{
-			ID:  s.NextID(),
-			Sub: sub,
-			Req: itemreq,
+			ID:             s.NextID(),
+			Sub:            sub,
+			Req:            itemreq,
+			sampleInterval: time.Duration(intervals[i] * float64(time.Millisecond)),
 		}
 
 		// book keeping of the new item
@@ -347,14 +514,13 @@ func (s *MonitoredItemService) CreateMonitoredItems(sc *uasc.SecureChannel, r ua
 		res[i] = &ua.MonitoredItemCreateResult{
 			StatusCode:              ua.StatusOK,
 			MonitoredItemID:         item.ID,
-			RevisedSamplingInterval: sub.RevisedPublishingInterval,
+			RevisedSamplingInterval: intervals[i],
 			RevisedQueueSize:        1,
 			FilterResult:            ua.NewExtensionObject(nil),
 		}
-		// do an initial update for the nodeids in the background.
-		// These lock the mutex so we can't do them inline here.
-		// This will cause them to happen once we unlock.
-		go s.ChangeNotification(nodeid)
+		// Deliver the initial value in the background, since it reads the
+		// namespace and that must not happen under Mu.
+		go s.initialNotification(&item)
 
 	}
 
