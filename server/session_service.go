@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/rand"
 	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -52,14 +53,21 @@ func (s *SessionService) CreateSession(sc *uasc.SecureChannel, r ua.Request, req
 		return nil, ua.StatusBadSecurityChecksFailed
 	}
 
-	// New session
-	sess := s.srv.sb.NewSession()
-	sess.createChannelID = sc.ID()
-
-	// Ensure session timeout is reasonable
-	sess.cfg.sessionTimeout = time.Duration(req.RequestedSessionTimeout) * time.Millisecond
-	if sess.cfg.sessionTimeout > sessionTimeoutMax || sess.cfg.sessionTimeout < sessionTimeoutMin {
-		sess.cfg.sessionTimeout = sessionTimeoutDefault
+	// Honour the requested session timeout as closely as the allowed range
+	// permits (Part 4, 5.6.2): clamp a positive request into the range and
+	// give the default to one that is zero, negative or NaN. Clamp the whole
+	// milliseconds before converting: a huge request overflows time.Duration
+	// and can wrap into range, and NaN fails every comparison.
+	var timeout time.Duration
+	switch ms := math.Trunc(req.RequestedSessionTimeout); {
+	case !(req.RequestedSessionTimeout > 0):
+		timeout = sessionTimeoutDefault
+	case ms < float64(sessionTimeoutMin/time.Millisecond):
+		timeout = sessionTimeoutMin
+	case ms > float64(sessionTimeoutMax/time.Millisecond):
+		timeout = sessionTimeoutMax
+	default:
+		timeout = time.Duration(ms) * time.Millisecond
 	}
 
 	nonce := make([]byte, sessionNonceLength)
@@ -67,13 +75,15 @@ func (s *SessionService) CreateSession(sc *uasc.SecureChannel, r ua.Request, req
 		log.Printf("error creating session nonce")
 		return nil, ua.StatusBadInternalError
 	}
-	sess.serverNonce = nonce
-	sess.remoteCertificate = req.ClientCertificate
-
 	sig, alg, err := sc.NewSessionSignature(req.ClientCertificate, req.ClientNonce)
 	if err != nil {
 		log.Printf("error creating session signature")
 		return nil, ua.StatusBadInternalError
+	}
+	// Publish the session only once every field the reaper observes is ready.
+	sess, err := s.srv.sb.newSessionOnChannel(sc.ID(), timeout, nonce, req.ClientCertificate)
+	if err != nil {
+		return nil, err
 	}
 
 	matching_endpoints := make([]*ua.EndpointDescription, 0)
@@ -171,6 +181,9 @@ func (s *SessionService) ActivateSession(sc *uasc.SecureChannel, r ua.Request, r
 			s.warnRefusal(sc, "ActivateSession from %s refused: session cannot move to a different identity: %s", remoteAddr(sc), code)
 			return nil, code
 		}
+	}
+	if !s.srv.touchSession(sess) {
+		return nil, ua.StatusBadSessionIDInvalid
 	}
 
 	nonce := make([]byte, sessionNonceLength)

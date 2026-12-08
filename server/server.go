@@ -39,11 +39,18 @@ type Server struct {
 	endpoints  []*ua.EndpointDescription
 	namespaces []NameSpace
 
-	l  *uacp.Listener
-	cb *channelBroker
-	sb *sessionBroker
+	l                *uacp.Listener
+	cb               *channelBroker
+	sb               *sessionBroker
+	sessionsStop     chan struct{}
+	sessionsStopOnce sync.Once
 
 	refusals refusalLog
+
+	// requestReceived is when the request the dispatcher is handling was
+	// received. A session's idle time counts from it. Only the dispatcher
+	// goroutine uses it.
+	requestReceived time.Time
 
 	// nextSecureChannelID uint32
 
@@ -130,11 +137,12 @@ func New(opts ...Option) *Server {
 	}
 
 	s := &Server{
-		url:      url,
-		cfg:      cfg,
-		cb:       newChannelBroker(cfg.logger, cfg.responseWriteTimeout, cfg.requestDispatchTimeout),
-		sb:       newSessionBroker(cfg.logger),
-		handlers: make(map[uint16]Handler),
+		url:          url,
+		cfg:          cfg,
+		cb:           newChannelBroker(cfg.logger, cfg.responseWriteTimeout, cfg.requestDispatchTimeout),
+		sb:           newSessionBroker(cfg.logger),
+		sessionsStop: make(chan struct{}),
+		handlers:     make(map[uint16]Handler),
 		namespaces: []NameSpace{
 			NewNameSpace("http://opcfoundation.org/UA/"), // ns:0
 		},
@@ -291,8 +299,13 @@ func (s *Server) Start(ctx context.Context) error {
 	// Set before the first connection is accepted; the channels only read it.
 	s.cb.enabledSecurity = enabledSecurity(s.Endpoints())
 
+	s.cb.onClosed = func(channel uint32) {
+		s.reportExpiredSessions(s.sb.closeUnactivated(channel), "channel_closed_unactivated")
+	}
+	s.cb.onRegistered = s.sb.channelOpened
 	go s.acceptAndRegister(ctx, s.l)
 	go s.monitorConnections(ctx)
+	go s.monitorSessions(ctx)
 
 	return nil
 }
@@ -307,6 +320,7 @@ func (s *Server) setServerState(state ua.ServerState) {
 // and stops listening on all endpoints
 func (s *Server) Close() error {
 	s.setServerState(ua.ServerStateShutdown)
+	s.sessionsStopOnce.Do(func() { close(s.sessionsStop) })
 
 	// Close the listener, preventing new sessions from starting
 	if s.l != nil {
@@ -314,7 +328,91 @@ func (s *Server) Close() error {
 	}
 
 	// Shut down all secure channels and UACP connections
-	return s.cb.Close()
+	err := s.cb.Close()
+	s.closeExpiredSessions(s.sb.removeMatching(func(*session) bool { return true }))
+	return err
+}
+
+func (s *Server) closeExpiredSessions(sessions []*session) {
+	for _, sess := range sessions {
+		if s.SubscriptionService != nil {
+			s.SubscriptionService.deleteSessionSubscriptions(sess)
+		}
+		abortPublishRequests(sess)
+	}
+}
+
+// abortPublishRequests answers every Publish request still queued on a
+// terminated session with Bad_SessionClosed (Part 4, 5.6.2). Nothing else will
+// ever take them off the queue.
+func abortPublishRequests(sess *session) {
+	for {
+		select {
+		case pr := <-sess.PublishRequests:
+			ctx, cancel := context.WithTimeout(context.Background(), errorNotifyTimeout)
+			_ = pr.Channel.SendResponseWithContext(ctx, pr.ID, &ua.ServiceFault{ResponseHeader: responseHeader(requestHandle(pr.Req), ua.StatusBadSessionClosed)})
+			cancel()
+		default:
+			return
+		}
+	}
+}
+
+// reportExpiredSessions logs each session the server closed on its own, with a
+// session_expired diagnostic whose close_cause says why: "idle_timeout" for a
+// session that had no request accepted within its timeout, and
+// "channel_closed_unactivated" for one whose secure channel closed before it
+// was activated. A later request with one of their tokens fails its session
+// lookup just like a token the server never issued, and this is what tells
+// the two apart. Server.Close ends sessions without reporting them.
+func (s *Server) reportExpiredSessions(sessions []*session, cause string) {
+	for _, sess := range sessions {
+		channel := sess.createChannelID
+		if sess.activated.Load() {
+			channel = sess.channelID.Load()
+		}
+		emitDiagInfo(s.cfg.logger, diagPayload{
+			Event:           "session_expired",
+			SecureChannelID: channel,
+			SessionID:       sess.ID.String(),
+			CloseCause:      cause,
+		})
+		if s.cfg.logger != nil {
+			s.cfg.logger.Info("session expired: id=%s cause=%s channel=%d timeout=%s", sess.ID, cause, channel, sess.cfg.sessionTimeout)
+		}
+	}
+}
+
+func (s *Server) touchSession(sess *session) bool {
+	ok, expired := s.sb.touch(sess, s.requestReceived)
+	if expired != nil {
+		s.reportExpiredSessions([]*session{expired}, "idle_timeout")
+		s.closeExpiredSessions([]*session{expired})
+	}
+	return ok
+}
+
+func (s *Server) monitorSessions(ctx context.Context) {
+	ticker := time.NewTicker(sessionTimeoutMin)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.sessionsStop:
+			return
+		case now := <-ticker.C:
+			// A request the dispatcher has not finished with may be the one
+			// that keeps a session alive, so expire sessions only as of when
+			// the oldest such request was received.
+			if oldest, ok := s.cb.oldestUnhandled(); ok && oldest.Before(now) {
+				now = oldest
+			}
+			expired := s.sb.expired(now)
+			s.reportExpiredSessions(expired, "idle_timeout")
+			s.closeExpiredSessions(expired)
+		}
+	}
 }
 
 type temporary interface {
@@ -405,6 +503,7 @@ func (s *Server) monitorConnections(ctx context.Context) {
 		}
 
 		// todo: should this be delegated to another goroutine in case handling this hangs?
+		s.requestReceived = msg.received
 		s.handleService(ctx, sc, msg.RequestID, msg.Request())
 	}
 }
