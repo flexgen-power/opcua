@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rsa"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -40,6 +41,8 @@ type Server struct {
 	namespaces []NameSpace
 
 	l                *uacp.Listener
+	closing          bool                    // set by Close; guarded by mu
+	pending          map[*uacp.Conn]struct{} // accepted, Hello not yet answered; guarded by mu
 	cb               *channelBroker
 	sb               *sessionBroker
 	sessionsStop     chan struct{}
@@ -85,6 +88,7 @@ type serverConfig struct {
 	cap                    ServerCapabilities
 	responseWriteTimeout   time.Duration
 	requestDispatchTimeout time.Duration
+	helloTimeout           time.Duration
 
 	// minimumSamplingInterval is the sampling floor, in milliseconds, for every
 	// monitored item.
@@ -127,6 +131,7 @@ func New(opts ...Option) *Server {
 		softwareVersion:        "0.0.0-dev",            // override with the SoftwareVersion option
 		responseWriteTimeout:   10 * time.Second,
 		requestDispatchTimeout: 30 * time.Second,
+		helloTimeout:           10 * time.Second,
 	}
 	for _, opt := range opts {
 		opt(cfg)
@@ -322,9 +327,18 @@ func (s *Server) Close() error {
 	s.setServerState(ua.ServerStateShutdown)
 	s.sessionsStopOnce.Do(func() { close(s.sessionsStop) })
 
-	// Close the listener, preventing new sessions from starting
+	// Close the listener, preventing new sessions from starting, and the
+	// connections whose Hello has not been answered yet.
+	s.mu.Lock()
+	s.closing = true
+	pending := s.pending
+	s.pending = nil
+	s.mu.Unlock()
 	if s.l != nil {
 		s.l.Close()
+	}
+	for c := range pending {
+		c.Close()
 	}
 
 	// Shut down all secure channels and UACP connections
@@ -415,47 +429,104 @@ func (s *Server) monitorSessions(ctx context.Context) {
 	}
 }
 
-type temporary interface {
-	Temporary() bool
-}
-
 func (s *Server) acceptAndRegister(ctx context.Context, l *uacp.Listener) {
+	var backoff time.Duration
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
-			c, err := l.Accept(ctx)
-			if err != nil {
-				switch x := err.(type) {
-				case *net.OpError:
-					// socket closed. Cannot recover from this.
-					if s.cfg.logger != nil {
-						s.cfg.logger.Error("socket closed: %s", err)
-					}
-					return
-				case temporary:
-					if x.Temporary() {
-						continue
-					}
-				default:
-					if s.cfg.logger != nil {
-						s.cfg.logger.Error("error accepting connection: %s", err)
-					}
-					continue
-				}
-			}
-
-			emitDiagInfo(s.cfg.logger, diagPayload{
-				Event:      "connection_registered",
-				RemoteAddr: c.RemoteAddr().String(),
-			})
-			go s.cb.RegisterConn(ctx, c, s.cfg.certificate, s.cfg.privateKey)
-			if s.cfg.logger != nil {
-				s.cfg.logger.Info("registered connection: %s", c.RemoteAddr())
-			}
 		}
+
+		// AcceptConn returns as soon as TCP accepts. The client's Hello is read
+		// in the connection's own goroutine, so what one connection does
+		// before or during its Hello never stops the server accepting others.
+		c, err := l.AcceptConn()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				// The listener itself was closed. Cannot recover from this.
+				if s.cfg.logger != nil {
+					s.cfg.logger.Info("listener closed: %s", err)
+				}
+				return
+			}
+			// Any other error is about one connection or a passing shortage
+			// (such as of file descriptors). Wait a little and carry on.
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else {
+				backoff = min(2*backoff, time.Second)
+			}
+			if s.cfg.logger != nil {
+				s.cfg.logger.Error("error accepting connection: %s; retrying in %s", err, backoff)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			continue
+		}
+		backoff = 0
+
+		if !s.trackPending(c) {
+			c.Close()
+			return
+		}
+		go s.handshakeAndRegister(ctx, l, c)
 	}
+}
+
+// trackPending records c as a connection whose Hello has not been handled
+// yet, so Close can close it. It reports false if the server is closing.
+func (s *Server) trackPending(c *uacp.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return false
+	}
+	if s.pending == nil {
+		s.pending = make(map[*uacp.Conn]struct{})
+	}
+	s.pending[c] = struct{}{}
+	return true
+}
+
+// untrackPending removes c from the pending set. It reports false if the
+// server is closing, in which case the caller must not register c.
+func (s *Server) untrackPending(c *uacp.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.pending, c)
+	return !s.closing
+}
+
+// handshakeAndRegister answers the client's Hello on c, bounded by the Hello
+// timeout, and hands the connection to the channel broker. A failure closes c
+// and affects no other connection.
+func (s *Server) handshakeAndRegister(ctx context.Context, l *uacp.Listener, c *uacp.Conn) {
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	err := l.ServerHandshake(c, s.cfg.helloTimeout)
+	stop()
+	if !s.untrackPending(c) {
+		c.Close()
+		return
+	}
+	if err != nil {
+		if s.cfg.logger != nil {
+			s.cfg.logger.Warn("connection from %s closed before its Hello was answered: %s", c.RemoteAddr(), err)
+		}
+		return
+	}
+
+	emitDiagInfo(s.cfg.logger, diagPayload{
+		Event:      "connection_registered",
+		RemoteAddr: c.RemoteAddr().String(),
+	})
+	if s.cfg.logger != nil {
+		s.cfg.logger.Info("registered connection: %s", c.RemoteAddr())
+	}
+	s.cb.RegisterConn(ctx, c, s.cfg.certificate, s.cfg.privateKey)
 }
 
 // monitorConnections reads messages off the secure channel connection and

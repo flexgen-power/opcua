@@ -150,17 +150,48 @@ func Listen(ctx context.Context, endpoint string, ack *Acknowledge) (*Listener, 
 //
 // The first param ctx is to be passed to monitor(), which monitors and handles
 // incoming messages automatically in another goroutine.
+//
+// Accept reads the client's Hello before it returns, so a client that is slow
+// to send it holds up the caller. A server that accepts in a loop should use
+// AcceptConn and run ServerHandshake for each connection on its own.
 func (l *Listener) Accept(ctx context.Context) (*Conn, error) {
+	conn, err := l.AcceptConn()
+	if err != nil {
+		return nil, err
+	}
+	if err := l.ServerHandshake(conn, 0); err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+// AcceptConn waits for the next TCP connection and returns it without reading
+// anything from it. The caller must complete the handshake with
+// ServerHandshake before using the connection.
+func (l *Listener) AcceptConn() (*Conn, error) {
 	c, err := l.l.AcceptTCP()
 	if err != nil {
 		return nil, err
 	}
-	conn := &Conn{TCPConn: c, id: nextid(), ack: l.ack}
-	if err := conn.srvhandshake(l.endpoint); err != nil {
-		c.Close()
-		return nil, err
+	return &Conn{TCPConn: c, id: nextid(), ack: l.ack}, nil
+}
+
+// ServerHandshake reads the client's Hello on a connection returned by
+// AcceptConn and answers it with an Acknowledge. When timeout is positive the
+// exchange must finish within it. On error the connection is closed and only
+// that connection is affected.
+func (l *Listener) ServerHandshake(c *Conn, timeout time.Duration) error {
+	if timeout > 0 {
+		_ = c.TCPConn.SetDeadline(time.Now().Add(timeout))
 	}
-	return conn, nil
+	if err := c.srvhandshake(l.endpoint); err != nil {
+		c.TCPConn.Close()
+		return err
+	}
+	if timeout > 0 {
+		_ = c.TCPConn.SetDeadline(time.Time{})
+	}
+	return nil
 }
 
 // Close closes the Listener.
