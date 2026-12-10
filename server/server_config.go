@@ -146,6 +146,16 @@ func RequestDispatchTimeout(timeout time.Duration) Option {
 	}
 }
 
+// HelloTimeout bounds how long a new connection has to complete its Hello.
+// A connection that has not done so in time is closed. The handshake of each
+// connection runs on its own, so a slow or silent client never delays the
+// next one. A non-positive value disables the bound.
+func HelloTimeout(timeout time.Duration) Option {
+	return func(s *serverConfig) {
+		s.helloTimeout = timeout
+	}
+}
+
 // MinimumSamplingInterval sets the fastest sampling interval, in milliseconds,
 // that the server grants a monitored item. CreateMonitoredItems revises a
 // faster requested interval up to it, also for an item whose node does not

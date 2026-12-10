@@ -202,3 +202,57 @@ NEXT:
 	got = got[:n]
 	require.Equal(t, want, got)
 }
+
+// ServerHandshake refuses a ReverseHello instead of dialling the address it
+// names: that would let a peer make the server connect anywhere.
+func TestServerHandshakeRefusesReverseHello(t *testing.T) {
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer target.Close()
+	dialled := make(chan struct{}, 1)
+	go func() {
+		if c, err := target.Accept(); err == nil {
+			c.Close()
+			dialled <- struct{}{}
+		}
+	}()
+
+	// The listener compares a ReverseHello's EndpointURL with the endpoint it
+	// was created with, so send exactly that: only the refusal stops the dial.
+	endpoint := "opc.tcp://127.0.0.1:0"
+	ln, err := Listen(context.Background(), endpoint, nil)
+	require.NoError(t, err)
+	defer ln.Close()
+
+	result := make(chan error, 1)
+	go func() {
+		c, err := ln.AcceptConn()
+		if err != nil {
+			result <- err
+			return
+		}
+		result <- ln.ServerHandshake(c, 2*time.Second)
+	}()
+
+	client, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer client.Close()
+	body, err := (&ReverseHello{ServerURI: target.Addr().String(), EndpointURL: endpoint}).Encode()
+	require.NoError(t, err)
+	hdr, err := (&Header{MessageType: MessageTypeReverseHello, ChunkType: 'F', MessageSize: uint32(8 + len(body))}).Encode()
+	require.NoError(t, err)
+	_, err = client.Write(append(hdr, body...))
+	require.NoError(t, err)
+
+	select {
+	case err := <-result:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServerHandshake did not return")
+	}
+	select {
+	case <-dialled:
+		t.Fatal("the server dialled the address in the ReverseHello")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
