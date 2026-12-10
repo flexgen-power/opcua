@@ -3,6 +3,7 @@ package uatest_test
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -75,8 +76,9 @@ func helloWithin(t *testing.T, endpoint string, within time.Duration) (string, e
 		return "", err
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(within))
+	// A TCP read can return part of the header; read all of it.
 	hdr := make([]byte, 8)
-	if _, err := conn.Read(hdr); err != nil {
+	if _, err := io.ReadFull(conn, hdr); err != nil {
 		return "", err
 	}
 	return string(hdr[:4]), nil
@@ -166,7 +168,10 @@ func TestServerSurvivesAResetPartWayThroughHello(t *testing.T) {
 // One client that connects and says nothing. Can a second client connect
 // while the first is still there, and does the server drop the silent one?
 func TestASilentClientDoesNotBlockTheNext(t *testing.T) {
-	endpoint := startAcceptTestServer(t, server.HelloTimeout(2*time.Second))
+	// The Hello timeout is longer than the second client's deadline, so its
+	// Acknowledge must arrive while the silent client's handshake is still
+	// pending: a server that handled handshakes one at a time would fail.
+	endpoint := startAcceptTestServer(t, server.HelloTimeout(8*time.Second))
 	silent, err := net.Dial("tcp", hostPort(endpoint))
 	if err != nil {
 		t.Fatal(err)
@@ -174,7 +179,7 @@ func TestASilentClientDoesNotBlockTheNext(t *testing.T) {
 	defer silent.Close()
 	time.Sleep(200 * time.Millisecond)
 
-	got, err := helloWithin(t, endpoint, 5*time.Second)
+	got, err := helloWithin(t, endpoint, 3*time.Second)
 	t.Logf("second client while the first is silent: %q, %v", got, err)
 	if err != nil || got != "ACKF" {
 		t.Error("a silent client kept a second client from connecting")

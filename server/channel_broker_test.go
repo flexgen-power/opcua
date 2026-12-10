@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -310,5 +312,58 @@ func TestRegisterConnClosesChannelWhenDispatcherStallsAfterProgress(t *testing.T
 	}
 	if n := channelCount(cb); n != 1 {
 		t.Fatalf("channel map has %d entries, want 1", n)
+	}
+}
+
+// A connection registered after Close would be missed by Close's sweep and
+// outlive the server, so RegisterConn refuses it and closes the connection.
+func TestRegisterConnAfterCloseIsRefused(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	l, err := uacp.Listen(ctx, "opc.tcp://127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer l.Close()
+	accepted := make(chan *uacp.Conn, 1)
+	go func() {
+		c, err := l.Accept(ctx)
+		if err == nil {
+			accepted <- c
+		}
+		close(accepted)
+	}()
+	clientC, err := uacp.Dial(ctx, "opc.tcp://"+l.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer clientC.Close()
+	serverC, ok := <-accepted
+	if !ok {
+		t.Fatal("accept failed")
+	}
+
+	cb := newChannelBroker(nil, time.Second, time.Second)
+	if err := cb.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	registered := make(chan error, 1)
+	go func() { registered <- cb.RegisterConn(ctx, serverC, nil, nil) }()
+	select {
+	case err := <-registered:
+		if !errors.Is(err, errChannelBrokerClosed) {
+			t.Fatalf("RegisterConn after Close = %v, want errChannelBrokerClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("RegisterConn after Close took the connection instead of refusing it")
+	}
+	if n := channelCount(cb); n != 0 {
+		t.Fatalf("channel map has %d entries after a refused registration", n)
+	}
+	_ = clientC.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := clientC.Read(make([]byte, 1)); err == nil {
+		t.Fatal("the refused connection is still open")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatal("the refused connection was not closed")
 	}
 }

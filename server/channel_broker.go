@@ -60,8 +60,11 @@ type channelBroker struct {
 
 	wg sync.WaitGroup
 
-	// mu protects concurrent modification of s, secureChannelID, and secureTokenID
+	// mu protects concurrent modification of s, secureChannelID, secureTokenID and closed
 	mu sync.RWMutex
+	// closed is set by Close. A connection registered after it would be missed
+	// by Close's sweep and outlive the server, so RegisterConn refuses it.
+	closed bool
 	// s is a slice of all SecureChannels watched by the channelBroker
 	s map[uint32]*uasc.SecureChannel
 
@@ -206,6 +209,9 @@ func (c *channelBroker) sinceEpoch() time.Duration {
 // of connections and starts waiting for data on it.  Data is pushed onto the broker's
 // Response channel
 // Blocks until the context is done, the connection closes, or a critical error
+// errChannelBrokerClosed is returned by RegisterConn once Close has run.
+var errChannelBrokerClosed = errors.New("server: channel broker is closed")
+
 func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, localCert []byte, localKey *rsa.PrivateKey) error {
 	cfg := defaultChannelConfig()
 	cfg.Certificate = localCert
@@ -241,6 +247,12 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 	}
 
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		sc.Close()
+		conn.Close()
+		return errChannelBrokerClosed
+	}
 	c.s[secureChannelID] = sc
 	channelCount := len(c.s)
 	c.wg.Add(1)
@@ -347,6 +359,7 @@ outer:
 func (c *channelBroker) Close() error {
 	var err error
 	c.mu.Lock()
+	c.closed = true
 	for _, s := range c.s {
 		s.Close()
 	}
