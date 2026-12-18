@@ -969,6 +969,14 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		instance.Lock()
 		defer instance.Unlock()
 		prev := instance.algo
+		oldExpires := instance.createdAt.Add(prevLifetime)
+		if instance.createdAt.IsZero() {
+			oldExpires = time.Now().Add(prevLifetime)
+		}
+		outgoing := instance.previousSend
+		if !instance.waitingForPeer.Load() || outgoing == nil || !time.Now().Before(outgoing.expires) {
+			outgoing = &serverSendToken{id: instance.securityTokenID, algo: prev, expires: oldExpires}
+		}
 		defer func() {
 			if err != nil {
 				instance.algo = prev
@@ -984,14 +992,27 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 		}
 		if renewal {
 			// Requests the client sent before it saw this response are
-			// still secured with the old token. Keep its keys for the rest
-			// of its lifetime so they verify.
+			// still secured with the old token. Keep its keys until the
+			// token's lifetime plus 25% has passed, and for at least a
+			// quarter lifetime after this renewal, so requests in flight
+			// across a late renewal still verify.
 			instance.prevAlgo = prev
 			instance.prevTokenID = instance.securityTokenID
-			instance.prevExpires = time.Now().Add(prevLifetime / 4)
+			instance.prevExpires = oldExpires.Add(prevLifetime / 4)
+			if floor := time.Now().Add(prevLifetime / 4); instance.prevExpires.Before(floor) {
+				instance.prevExpires = floor
+			}
+			// Outgoing messages stay under the token the client is known
+			// to hold until it sends a chunk under the new token that
+			// verifies, or the held-back token's lifetime ends. See
+			// outgoingTokenID and verifyAndDecrypt.
+			instance.previousSend = outgoing
+			instance.waitingForPeer.Store(true)
 		}
 		instance.securityTokenID = tokenID
 		instance.algo = sym
+		instance.createdAt = resp.SecurityToken.CreatedAt
+		instance.revisedLifetime = time.Duration(resp.SecurityToken.RevisedLifetime) * time.Millisecond
 		instance.SetMaximumBodySize(int(s.c.SendBufSize()))
 		instance.state = channelActive // todo(fs): is this correct?
 		return nil
