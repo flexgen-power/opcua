@@ -162,6 +162,7 @@ func New(opts ...Option) *Server {
 			ShutdownReason:      &ua.LocalizedText{},
 		},
 	}
+	s.wireChannelBroker()
 	s.cb.certValidator = cfg.clientCertValidator
 
 	// init server address space
@@ -295,19 +296,30 @@ func (s *Server) Start(ctx context.Context) error {
 	if s.cb == nil {
 		s.cb = newChannelBroker(s.cfg.logger, s.cfg.responseWriteTimeout, s.cfg.requestDispatchTimeout)
 		s.cb.certValidator = s.cfg.clientCertValidator
+		s.wireChannelBroker()
 	}
 	// Set before the first connection is accepted; the channels only read it.
 	s.cb.enabledSecurity = enabledSecurity(s.Endpoints())
+	// A broker that an earlier Close shut registers connections again.
+	s.cb.open()
 
-	s.cb.onClosed = func(channel uint32) {
-		s.reportExpiredSessions(s.sb.closeUnactivated(channel), "channel_closed_unactivated")
-	}
-	s.cb.onRegistered = s.sb.channelOpened
 	go s.acceptAndRegister(ctx, s.l)
 	go s.monitorConnections(ctx)
 	go s.monitorSessions(ctx)
 
 	return nil
+}
+
+// wireChannelBroker connects the channel broker's callbacks to the session
+// broker. It runs once, when the broker is created, not on every Start: a
+// channel goroutine from an earlier run can still be reading the callbacks
+// when the server is started again, because Close stops waiting for channels
+// after a timeout.
+func (s *Server) wireChannelBroker() {
+	s.cb.onClosed = func(channel uint32) {
+		s.reportExpiredSessions(s.sb.closeUnactivated(channel), "channel_closed_unactivated")
+	}
+	s.cb.onRegistered = s.sb.channelOpened
 }
 
 func (s *Server) setServerState(state ua.ServerState) {
