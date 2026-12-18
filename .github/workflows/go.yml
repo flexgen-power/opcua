@@ -59,3 +59,29 @@ jobs:
 
       - name: Integration tests, client against server
         run: make selfintegration
+
+  # An independent client implementation against the server, so that the two
+  # sides of the protocol are not checked only against each other.
+  interop:
+    name: Interop (asyncua client)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          # The test job for the same Go version saves the build cache. This
+          # job would only take its key and leave it without the test objects.
+          cache: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11.X"
+
+      - name: Run the asyncua interop check
+        run: make interop
